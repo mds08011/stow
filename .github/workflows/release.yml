@@ -4,13 +4,11 @@ name: Build and Release APK
 # Requires four repository secrets — see docs/release-signing.md for one-time setup:
 #   STOW_KEYSTORE_BASE64, STOW_KEYSTORE_PASSWORD, STOW_KEY_ALIAS, STOW_KEY_PASSWORD
 
+# The tag is v<versionName> from app/build.gradle.kts. There is no version box: the
+# session preparing a release bumps versionName and versionCode in a commit, and the
+# release is one click on Run workflow. The run stops if that tag already exists.
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version Tag (e.g., v2.5)'
-        required: true
-        default: 'v2.5'
 
 jobs:
   build:
@@ -18,6 +16,25 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v6
+
+      - name: Read version from build.gradle.kts
+        id: ver
+        run: |
+          NAME=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts)
+          CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts)
+          if [ -z "$NAME" ] || [ -z "$CODE" ]; then
+            echo "::error::Could not read versionName/versionCode from app/build.gradle.kts."
+            exit 1
+          fi
+          TAG="v$NAME"
+          LAST=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1)
+          echo "build.gradle.kts: versionName $NAME, versionCode $CODE -> tag $TAG (last tag: ${LAST:-none})"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG already exists (last tag: ${LAST:-none}). Bump versionName and versionCode in app/build.gradle.kts, commit, then run again."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "### Releasing $TAG (versionCode $CODE). Last tag was ${LAST:-none}." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -57,14 +74,14 @@ jobs:
       - name: Rename APK with Version Tag
         run: |
           mv app/build/outputs/apk/release/app-release.apk \
-             "app/build/outputs/apk/release/stow-app-${{ github.event.inputs.version }}.apk"
+             "app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          tag_name: ${{ github.event.inputs.version }}
-          files: app/build/outputs/apk/release/stow-app-${{ github.event.inputs.version }}.apk
+          tag_name: ${{ steps.ver.outputs.tag }}
+          files: app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk
 
       - name: Remove keystore from runner
         if: always()

@@ -1,6 +1,6 @@
 # Release signing — one-time setup
 
-Stow's release APKs are signed with a single, stable keystore so that updates install **in place**. This page is the one-time setup the maintainer performs; after it, releases work exactly as before (Actions → *Build and Release APK* → enter a version tag).
+Stow's release APKs are signed with a single, stable keystore so that updates install **in place**. This page is the one-time setup the maintainer performs; after it, releases are one click (Actions → *Build and Release APK* → *Run workflow*).
 
 ## Why this exists
 
@@ -50,7 +50,7 @@ Delete the `.b64` file afterwards; it is as sensitive as the keystore itself.
 
 ## Step 4 — Release as usual
 
-Actions → **Build and Release APK** → *Run workflow* → enter the tag (e.g. `v2.5`).
+First bump `versionName` and `versionCode` in `app/build.gradle.kts` and commit. Then Actions → **Build and Release APK** → *Run workflow*. There is no version box: the tag is `v<versionName>`, and the run stops before building if that tag already exists. The run summary shows the tag and the last one.
 
 The workflow decodes the keystore into the runner's temp directory, builds `assembleRelease`, runs `apksigner verify --print-certs` so a mis-signed APK fails the build rather than reaching users, publishes the Release, and deletes the keystore from the runner. If `STOW_KEYSTORE_BASE64` is missing the workflow fails immediately with a pointer back here, rather than silently shipping an unsignable build.
 
