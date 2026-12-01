@@ -39,7 +39,10 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private lateinit var sharedPreferences: SharedPreferences
-    private val polisher = TranscriptionPolisher()
+    private val polisher = TranscriptionPolisher(onResponse = { model, response ->
+        GroqUsage.record(applicationContext, model, response.headers, success = response.isSuccessful)
+        runOnUiThread { if (!isFinishing && !isDestroyed) refreshUsage() }
+    })
 
     private lateinit var btnRecord: Button
     private lateinit var etTranscription: EditText
@@ -173,9 +176,8 @@ class MainActivity : AppCompatActivity() {
                             ).show()
                         }
 
-                        val usage = intent.getIntExtra(RecordingService.EXTRA_USAGE, -1)
-                        if (usage != -1) {
-                            updateUsageText(usage)
+                        if (intent.getIntExtra(RecordingService.EXTRA_USAGE, -1) != -1) {
+                            refreshUsage()
                         }
 
                         if (isAutoPolishEnabled() && transcription.isNotBlank()) {
@@ -382,6 +384,8 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(receiver, filter)
         }
         sharedPreferences.edit().putBoolean(RecordingService.PREF_UI_VISIBLE, true).apply()
+        // The windows are rolling, so the line goes stale while the app is away.
+        refreshUsage()
         // First: everything below depends on isRecording being true to life.
         syncWithService()
         consumePendingResult()
@@ -1659,6 +1663,16 @@ class MainActivity : AppCompatActivity() {
                     apiKey = apiKey,
                     jargon = getJargon().orEmpty(),
                     model = model,
+                    onResponse = { response ->
+                        GroqUsage.record(
+                            applicationContext,
+                            model,
+                            response.headers,
+                            success = response.isSuccessful,
+                            audioSeconds = entry.durationSeconds ?: 0
+                        )
+                        runOnUiThread { if (!isFinishing && !isDestroyed) refreshUsage() }
+                    },
                     onSuccess = { parsed ->
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -2123,22 +2137,11 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun loadInitialUsage() {
-        val todayDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        val lastDate = sharedPreferences.getString("LastRecordedDate", "")
+    private fun loadInitialUsage() = refreshUsage()
 
-        var currentTotal = sharedPreferences.getInt("DailyUsageSeconds", 0)
-        if (todayDate != lastDate) {
-            currentTotal = 0
-        }
-
-        updateUsageText(currentTotal)
-    }
-
-    private fun updateUsageText(usageSeconds: Int) {
-        val minutes = usageSeconds / 60
-        val percent = (usageSeconds.toFloat() / 28800f * 100f).toInt()
-        tvUsage.text = "Today's Usage: ${minutes}m ($percent% of 8h Groq Free limit)"
+    /** Redraws the usage line from [GroqUsage]. See that object for what each figure means. */
+    private fun refreshUsage() {
+        tvUsage.text = GroqUsage.summary(this)
     }
 
     private var downloadReceiver: BroadcastReceiver? = null

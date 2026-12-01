@@ -4,6 +4,12 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.8.5] — 2026-12-01
+
+### Changed
+- **The usage line now measures against Groq's new Free limits**, which start on 2026-12-14: 100 requests a day per model, and for Whisper 30 minutes of audio an hour and 2 hours a day. The old line counted Stow's minutes against an 8-hour day. It now shows one line per model for the last 24 hours: requests out of 100, and for Whisper the audio this hour and today, each with a percentage. Audio is counted the way Groq bills it, 10 seconds minimum per request.
+- **Where each figure comes from is on the line.** Groq reports no audio usage, so the audio figures are Stow's own and miss the other apps on the same key. For requests, Groq's headers count the whole account. Until 12/14 they still report the old limit, so they are shown as Groq's own "left" count next to Stow's. From 12/14 the header is used for the percentage whenever it is higher. If Whisper responses turn out to carry no request headers, the line says so. Every response's rate-limit headers are also logged under `GroqUsage`.
+
 ## [2.8.4] — 2026-11-23
 
 Reliability for long notes and for bad signal. The fixes come from a code review on 2026-11-23 and an independent check of the change itself. None of them has run on a phone yet: the build passes and the unit tests pass, and the device checks are listed in [docs/roadmap.md](docs/roadmap.md).

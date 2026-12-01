@@ -20,8 +20,6 @@ import android.content.pm.ServiceInfo
 import okhttp3.*
 import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 class RecordingService : Service() {
@@ -1047,6 +1045,20 @@ class RecordingService : Service() {
                     return
                 }
 
+                // Before anything can fail the upload: a 429's headers are worth keeping
+                // too. Charged when Groq answered 200, whether or not the body parses.
+                try {
+                    GroqUsage.record(
+                        this@RecordingService,
+                        AudioTranscriber.MODEL_TURBO,
+                        response.headers,
+                        success = response.isSuccessful,
+                        audioSeconds = durationSeconds
+                    )
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "usage record failed", e)
+                }
+
                 if (!response.isSuccessful || responseBody == null) {
                     // Keep the audio: a 429 or a transient 5xx is worth retrying by hand,
                     // but not before the server says a retry could succeed.
@@ -1110,7 +1122,9 @@ class RecordingService : Service() {
                                 "warning=${entry.qualityWarning()}"
                         )
                     }
-                    newTotalUsage = updateUsage(durationSeconds)
+                    // GroqUsage was updated when the response arrived; this only tells
+                    // the screen to redraw the usage line.
+                    newTotalUsage = durationSeconds
                     // Ensure stow_history.json is flushed atomically before the service
                     // stops itself and Android can reclaim the idle process.
                     TranscriptionHistory.flush()
@@ -1290,26 +1304,5 @@ class RecordingService : Service() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = ClipData.newPlainText("Transcription", text)
         clipboard.setPrimaryClip(clip)
-    }
-
-    private fun updateUsage(durationSeconds: Int): Int {
-        val prefs = getSharedPreferences("StowPrefs", Context.MODE_PRIVATE)
-        val todayDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        val lastDate = prefs.getString("LastRecordedDate", "")
-
-        var currentTotal = prefs.getInt("DailyUsageSeconds", 0)
-
-        if (todayDate != lastDate) {
-            currentTotal = 0
-        }
-
-        currentTotal += durationSeconds
-
-        prefs.edit()
-            .putString("LastRecordedDate", todayDate)
-            .putInt("DailyUsageSeconds", currentTotal)
-            .apply()
-            
-        return currentTotal
     }
 }

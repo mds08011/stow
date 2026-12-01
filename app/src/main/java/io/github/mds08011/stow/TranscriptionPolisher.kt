@@ -24,7 +24,9 @@ class TranscriptionPolisher(
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    /** Called with every response, for [GroqUsage]. Runs on OkHttp's thread. */
+    private val onResponse: (model: String, response: Response) -> Unit = { _, _ -> }
 ) {
 
     /**
@@ -111,6 +113,11 @@ class TranscriptionPolisher(
 
             override fun onResponse(call: Call, response: Response) {
                 val responseBody = response.body?.string()
+                try {
+                    onResponse(model, response)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "usage record failed", e)
+                }
                 val rateLimit = formatRateLimit(
                     limit = response.header("x-ratelimit-limit-tokens"),
                     remaining = response.header("x-ratelimit-remaining-tokens"),

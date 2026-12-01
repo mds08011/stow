@@ -83,7 +83,9 @@ object AudioTranscriber {
         jargon: String,
         model: String,
         onSuccess: (TranscriptionResponse.Parsed) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        /** Called with every response, for [GroqUsage]. Runs on OkHttp's thread. */
+        onResponse: (Response) -> Unit = {}
     ) {
         if (!file.exists()) {
             onError("Saved audio is no longer available")
@@ -101,6 +103,11 @@ object AudioTranscriber {
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string()
+                try {
+                    onResponse(response)
+                } catch (e: Exception) {
+                    android.util.Log.w("AudioTranscriber", "usage record failed", e)
+                }
                 if (!response.isSuccessful || body == null) {
                     onError("API error: ${response.code}")
                     return
