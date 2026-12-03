@@ -74,12 +74,9 @@ Roughly in value order. See [assessment-2026-07.md](assessment-2026-07.md) for t
 
 | Item | Notes |
 |---|---|
-| Shorter usage block (proposed 2026-12-02, waiting on OK) | v2.8.5's block wraps to six lines (screenshot 2026-12-01, 5:41 PM). Proposed: highest percent first, percent only, one timestamp, e.g. `Audio this hour 82% · today 21% · drops 6:02 PM` / `Polish 8% · Transcribe 8%` / `Updated 5:41 PM`. "Drops" only at 75% or more, amber at 75%, red at 100%, full breakdown on tap. Same screenshot showed Whisper responses do carry Groq's request headers |
-| Daily update check on launch (proposed 2026-12-02, waiting on OK) | The updater runs only from About → Check for Updates, which is why v2.8.5 was never offered |
 | Screenshots in the README | **Deprioritised 2026-07-30** — documentation for prospective users, and there are none. Shot list ready in `screenshots/` if that changes |
 | Legacy launcher icon below API 26 | Either add PNG fallbacks or raise `minSdk` to 26 |
 | Dated result-field background | `@android:drawable/edit_text` is a Holo 9-patch; renders poorly in dark mode |
-| Background upload errors are silent (proposed for 2.8.6, waiting on OK) | A failed upload while backgrounded shows nothing until you reopen. Proposed: an "Upload failed, tap to retry" notification, like the result-ready one |
 | Encrypted API key storage | Judged not worth the dependency; README wording corrected instead |
 
 ### 4. Changing anything shared with Stow Web

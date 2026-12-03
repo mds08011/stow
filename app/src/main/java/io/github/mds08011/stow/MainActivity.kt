@@ -239,6 +239,8 @@ class MainActivity : AppCompatActivity() {
         tvMicIndicator = findViewById(R.id.tvMicIndicator)
         chronometer = findViewById(R.id.chronometer)
         tvUsage = findViewById(R.id.tvUsage)
+        usageDefaultColors = tvUsage.textColors
+        tvUsage.setOnClickListener { showUsageDetail() }
         tvVersion = findViewById(R.id.tvVersion)
         btnHistory = findViewById(R.id.btnHistory)
         btnPolish = findViewById(R.id.btnPolish)
@@ -386,6 +388,7 @@ class MainActivity : AppCompatActivity() {
         sharedPreferences.edit().putBoolean(RecordingService.PREF_UI_VISIBLE, true).apply()
         // The windows are rolling, so the line goes stale while the app is away.
         refreshUsage()
+        checkForUpdatesDaily()
         // First: everything below depends on isRecording being true to life.
         syncWithService()
         consumePendingResult()
@@ -2141,12 +2144,43 @@ class MainActivity : AppCompatActivity() {
 
     /** Redraws the usage line from [GroqUsage]. See that object for what each figure means. */
     private fun refreshUsage() {
-        tvUsage.text = GroqUsage.summary(this)
+        val report = GroqUsage.report(this)
+        tvUsage.text = report.text
+        when (report.level) {
+            GroqUsage.Level.OVER -> tvUsage.setTextColor(0xFFEF5350.toInt())
+            GroqUsage.Level.WARN -> tvUsage.setTextColor(0xFFFFB300.toInt())
+            GroqUsage.Level.NORMAL -> tvUsage.setTextColor(usageDefaultColors)
+        }
+        usageDetail = report.detail
+    }
+
+    private var usageDetail = ""
+    private lateinit var usageDefaultColors: android.content.res.ColorStateList
+
+    private fun showUsageDetail() {
+        AlertDialog.Builder(this)
+            .setTitle("Groq usage")
+            .setMessage(usageDetail)
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     private var downloadReceiver: BroadcastReceiver? = null
 
-    private fun checkForUpdates() {
+    /**
+     * Once a day when Stow comes to the front, quietly: an update is offered if there is
+     * one, and nothing is said otherwise. Until 2.8.6 the check ran only from About, so a
+     * release could sit unnoticed.
+     */
+    private fun checkForUpdatesDaily() {
+        val now = System.currentTimeMillis()
+        val last = sharedPreferences.getLong(PREF_LAST_UPDATE_CHECK, 0L)
+        if (now - last < 24 * 60 * 60 * 1000L) return
+        sharedPreferences.edit().putLong(PREF_LAST_UPDATE_CHECK, now).apply()
+        checkForUpdates(silent = true)
+    }
+
+    private fun checkForUpdates(silent: Boolean = false) {
         val client = okhttp3.OkHttpClient()
         val request = okhttp3.Request.Builder()
             .url("https://api.github.com/repos/mds08011/stow/releases/latest")
@@ -2154,6 +2188,7 @@ class MainActivity : AppCompatActivity() {
 
         client.newCall(request).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                if (silent) return
                 runOnUiThread {
                     Toast.makeText(this@MainActivity, "Failed to check for updates", Toast.LENGTH_SHORT).show()
                 }
@@ -2181,14 +2216,17 @@ class MainActivity : AppCompatActivity() {
 
                         val comparison = compareVersions(version, currentVersion)
                         if (comparison == null) {
+                            if (silent) return
                             runOnUiThread {
                                 Toast.makeText(this@MainActivity, "Error parsing version", Toast.LENGTH_SHORT).show()
                             }
                         } else if (comparison > 0 && downloadUrl.isNotEmpty()) {
                             runOnUiThread {
-                                showUpdateDialog(version, downloadUrl)
+                                // The daily check never interrupts a recording; it asks again tomorrow.
+                                if (silent && isRecording) return@runOnUiThread
+                                if (!isFinishing && !isDestroyed) showUpdateDialog(version, downloadUrl)
                             }
-                        } else {
+                        } else if (!silent) {
                             runOnUiThread {
                                 Toast.makeText(this@MainActivity, "App is up to date", Toast.LENGTH_SHORT).show()
                             }
@@ -2333,6 +2371,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PREF_AUTO_POLISH = "auto_polish"
+        private const val PREF_LAST_UPDATE_CHECK = "last_update_check"
         private const val PREF_POLISH_MODEL = "polish_model"
         private const val PREF_ASKED_BATTERY_OPT = "asked_battery_opt"
         private const val SEARCH_DEBOUNCE_MILLIS = 250L

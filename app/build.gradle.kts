@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.mds08011.stow"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "2.8.5"
+        versionCode = 23
+        versionName = "2.8.6"
     }
 
     // Release signing is supplied through environment variables so no keystore or

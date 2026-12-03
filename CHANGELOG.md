@@ -4,6 +4,15 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.8.6] — 2026-12-02
+
+### Changed
+- **The usage block is three short lines.** 2.8.5's block wrapped to six lines on the phone, repeated every figure as a count and a percentage, and named the source and the time on each model. It now reads, highest first: `Audio this hour 84% · today 21% · drops 6:02 PM`, `Polish 8% · Transcribe 8%`, `Updated 5:41 PM`. Percentages only. A line at 75% or more says when its figure next falls, and the block turns amber at 75% and red at 100%. Tap it for the counts and where each comes from.
+
+### Added
+- **A failed upload while Stow is in the background now notifies.** "Upload failed", with the reason. The audio is kept, and tapping opens Stow at the Retry button. Until now the failure waited silently for the next time you opened the app.
+- **Stow checks for an update once a day when it comes to the front**, and offers it only when there is one. The check used to run only from About, which is why 2.8.5 was never offered. It never interrupts a recording.
+
 ## [2.8.5] — 2026-12-01
 
 ### Changed

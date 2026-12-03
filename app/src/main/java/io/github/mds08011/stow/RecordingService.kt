@@ -287,6 +287,7 @@ class RecordingService : Service() {
 
         private const val RECORDING_NOTIFICATION_ID = 1
         const val RESULT_NOTIFICATION_ID = 2
+        private const val FAILED_NOTIFICATION_ID = 3
         private const val RECORDING_CHANNEL_ID = "StowChannel"
         private const val RESULT_CHANNEL_ID = "StowResultChannel"
         
@@ -832,6 +833,11 @@ class RecordingService : Service() {
                 liveLastError = earlier + message
             } else {
                 broadcastState(STATE_ERROR, earlier + message)
+                // With Stow in front, the screen already says it. Otherwise this is the
+                // only sign: until 2.8.6 a failure while away waited silently for a reopen.
+                if (!prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                    showUploadFailedNotification(earlier + message)
+                }
             }
             stopIfIdle()
         }
@@ -933,6 +939,9 @@ class RecordingService : Service() {
         // Already sending. A second run over the same files would upload the one in
         // flight twice. The service is in the foreground already, so returning is safe.
         if (uploadInFlight) return
+        // The failure it reported is being acted on.
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .cancel(FAILED_NOTIFICATION_ID)
 
         createNotificationChannel()
         // Before anything that might stop the service: one started with
@@ -1237,6 +1246,33 @@ class RecordingService : Service() {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** Tappable hand-off when the transcription finished with no UI on screen. */
+    /** Tapping it opens Stow, where the Retry button and the reason are waiting. */
+    private fun showUploadFailedNotification(message: String) {
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            FAILED_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val text = message.replace('\n', ' ').trim() + " The audio is kept. Tap to open Stow and retry."
+        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+            .setContentTitle("Upload failed")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(FAILED_NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            // Notification permission refused: the Retry button is still there on return.
+        }
+    }
+
     private fun showResultReadyNotification(text: String) {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

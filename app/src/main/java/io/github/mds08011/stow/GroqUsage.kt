@@ -144,58 +144,154 @@ object GroqUsage {
 
     // ---- reporting -------------------------------------------------------------------
 
-    /** The usage block for the main screen, or a one-line placeholder before any call. */
-    fun summary(context: Context, now: Long = System.currentTimeMillis()): String =
+    /** How loud the main-screen block should be. */
+    enum class Level { NORMAL, WARN, OVER }
+
+    /** A percentage against one limit, and when it next falls. */
+    internal data class Quota(val percent: Int, val dropsAt: Long?)
+
+    /** The main-screen block, how loud it is, and the full breakdown behind a tap. */
+    data class Report(val text: String, val level: Level, val detail: String)
+
+    const val WARN_PERCENT = 75
+
+    fun report(context: Context, now: Long = System.currentTimeMillis()): Report =
         synchronized(this) {
             val state = load(context)
             prune(state, now)
-            summarize(state, now, ::clock)
+            val (text, level) = compact(state, now, ::clock)
+            Report(text, level, detail(state, now, ::clock))
         }
 
-    internal fun summarize(
+    /**
+     * The block on the main screen: one line per kind of limit, the highest percentage
+     * first, percentages only, and one "Updated" time. A line at [WARN_PERCENT] or more
+     * also says when its worst figure next falls.
+     */
+    internal fun compact(
+        state: Map<String, ModelState>,
+        now: Long,
+        clock: (Long) -> String
+    ): Pair<String, Level> {
+        val whisper = state.filterKeys(::isWhisper).values
+        val chat = state.filterKeys { !isWhisper(it) }.values
+
+        val audioHour = whisper.map { audioQuota(it, now, HOUR_MS, NEW_AUDIO_SECONDS_PER_HOUR) }.maxBy0()
+        val audioDay = whisper.map { audioQuota(it, now, DAY_MS, NEW_AUDIO_SECONDS_PER_DAY) }.maxBy0()
+        val polish = chat.map { requestQuota(it, now) }.maxBy0()
+        val transcribe = whisper.map { requestQuota(it, now) }.maxBy0()
+
+        val lines = listOfNotNull(
+            line(listOf(
+                Part("Audio this hour", "this hour", audioHour),
+                Part("Audio today", "today", audioDay)
+            ), clock),
+            line(listOf(
+                Part("Polish", "Polish", polish),
+                Part("Transcribe", "Transcribe", transcribe)
+            ), clock)
+        ).sortedByDescending { it.first }
+
+        if (lines.isEmpty()) return "Groq: nothing used today" to Level.NORMAL
+
+        val top = lines.first().first
+        val level = when {
+            top >= 100 -> Level.OVER
+            top >= WARN_PERCENT -> Level.WARN
+            else -> Level.NORMAL
+        }
+        val updated = state.values.mapNotNull { m ->
+            listOfNotNull(m.calls.maxOrNull(), m.header?.at).maxOrNull()
+        }.maxOrNull()
+        val text = (lines.map { it.second } + listOfNotNull(updated?.let { "Updated ${clock(it)}" }))
+            .joinToString("\n")
+        return text to level
+    }
+
+    /** One part of a line: its label when it leads, its label after a " · ", its figure. */
+    private data class Part(val lead: String, val follow: String, val quota: Quota?)
+
+    /**
+     * Joins the non-zero parts of one line. The first part shown takes its full label, so
+     * "Audio today 21%" when nothing was sent this hour, not "today 21%".
+     */
+    private fun line(parts: List<Part>, clock: (Long) -> String): Pair<Int, String>? {
+        val shown = parts.filter { (it.quota?.percent ?: 0) > 0 }
+        if (shown.isEmpty()) return null
+        val body = shown.mapIndexed { i, p ->
+            "${if (i == 0) p.lead else p.follow} ${p.quota!!.percent}%"
+        }.joinToString(" · ")
+        val worst = shown.maxBy { it.quota!!.percent }.quota!!
+        val drops = worst.dropsAt
+            ?.takeIf { worst.percent >= WARN_PERCENT }
+            ?.let { " · drops ${clock(it)}" }
+            .orEmpty()
+        return worst.percent to body + drops
+    }
+
+    private fun List<Quota>.maxBy0(): Quota? = maxByOrNull { it.percent }
+
+    private fun audioQuota(m: ModelState, now: Long, window: Long, limit: Int): Quota {
+        val inWindow = m.audio.filter { now - it.first < window }
+        val used = inWindow.sumOf { it.second }
+        return Quota(pctOf(used, limit), inWindow.minOfOrNull { it.first }?.plus(window))
+    }
+
+    /** Stow's own count, unless Groq's org-wide header reports the new limit and more use. */
+    private fun requestQuota(m: ModelState, now: Long): Quota {
+        val local = m.calls.size
+        val localDrop = m.calls.minOrNull()?.plus(DAY_MS)
+        val h = freshNewLimitHeader(m, now)
+        val headerUsed = h?.let { it.limit - it.remaining }
+        return if (h != null && headerUsed!! >= local) {
+            Quota(pctOf(headerUsed, h.limit), h.resetMs?.let { h.at + it })
+        } else {
+            Quota(pctOf(local, NEW_REQUESTS_PER_DAY), localDrop)
+        }
+    }
+
+    /**
+     * Groq's header, but only once it reports the new limit and only while its window is
+     * open. Before 12/14 its refill rate is the old limit's, so "used" would understate.
+     */
+    private fun freshNewLimitHeader(m: ModelState, now: Long): HeaderSnapshot? = m.header
+        ?.takeIf { it.limit <= NEW_REQUESTS_PER_DAY }
+        ?.takeIf { it.resetMs == null || now < it.at + it.resetMs }
+
+    /** The breakdown behind a tap: counts, and where each figure comes from. */
+    internal fun detail(
         state: Map<String, ModelState>,
         now: Long,
         clock: (Long) -> String
     ): String {
         val active = state.filter { it.value.calls.isNotEmpty() || it.value.header != null }
-        if (active.isEmpty()) return "Groq use vs 12/14 Free limits: nothing sent in the last 24 h."
-        val lines = mutableListOf("Groq vs 12/14 Free limits, last 24 h:")
-        active.toSortedMap().forEach { (model, m) -> lines += modelLine(model, m, now, clock) }
-        return lines.joinToString("\n")
+        if (active.isEmpty()) return "Nothing sent to Groq in the last 24 hours."
+        val blocks = active.toSortedMap().map { (model, m) ->
+            val rows = mutableListOf<String>()
+            val h = freshNewLimitHeader(m, now)
+            val local = m.calls.size
+            rows += if (h != null && h.limit - h.remaining >= local) {
+                "Requests: ${h.limit - h.remaining} of ${h.limit} today, all apps (Groq)"
+            } else {
+                "Requests: $local of $NEW_REQUESTS_PER_DAY in 24 h, Stow only"
+            }
+            if (isWhisper(model)) {
+                val hour = m.audio.filter { now - it.first < HOUR_MS }.sumOf { it.second }
+                val day = m.audio.sumOf { it.second }
+                rows += "Audio: ${minutes(hour)} of 30 min this hour, ${minutes(day)} of 120 min in 24 h, Stow only"
+            }
+            m.header?.let { rows += "Groq says ${it.remaining} of ${it.limit} requests left, all apps, at ${clock(it.at)}" }
+            if (m.header == null && m.headersAbsentAt != null) rows += "Groq sent no request count"
+            "${label(model)}\n" + rows.joinToString("\n") { "  $it" }
+        }
+        val notes = "Limits are Groq's Free tier from 12/14: 100 requests a day per model, " +
+            "and for Whisper 30 min of audio an hour and 2 h a day. Groq reports no audio use, " +
+            "so audio is Stow's count only, at 10 s minimum per note. Windows are rolling."
+        return (blocks + notes).joinToString("\n\n")
     }
 
-    private fun modelLine(model: String, m: ModelState, now: Long, clock: (Long) -> String): String {
-        val local = m.calls.size
-        val h = m.header
-        // The header is the org-wide figure only once Groq reports the new limit; until
-        // then its refill rate is the old one and "used" would understate the day.
-        val headerUsed = h
-            ?.takeIf { it.limit <= NEW_REQUESTS_PER_DAY }
-            ?.takeIf { it.resetMs == null || now < it.at + it.resetMs }
-            ?.let { it.limit - it.remaining }
-        val orgWins = headerUsed != null && headerUsed >= local
-        val used = if (orgWins) headerUsed!! else local
-        val parts = mutableListOf(
-            "${used}/$NEW_REQUESTS_PER_DAY req (${pct(used, NEW_REQUESTS_PER_DAY)})" +
-                if (orgWins) " all apps" else " Stow only"
-        )
-        if (isWhisper(model)) {
-            val hour = m.audio.filter { now - it.first < HOUR_MS }.sumOf { it.second }
-            val day = m.audio.sumOf { it.second }
-            parts += "audio ${minutes(hour)}/30 min hr (${pct(hour, NEW_AUDIO_SECONDS_PER_HOUR)})"
-            parts += "${minutes(day)}/120 min day (${pct(day, NEW_AUDIO_SECONDS_PER_DAY)}), Stow only"
-        }
-        when {
-            h != null && !orgWins ->
-                parts += "Groq: ${h.remaining}/${h.limit} left all apps @${clock(h.at)}"
-            h == null && m.headersAbsentAt != null ->
-                parts += "Groq sends no request count"
-        }
-        return "${label(model)}: " + parts.joinToString(" · ")
-    }
-
-    /** Rounded up, like the minutes, so the line never reads lower than the limit's count. */
-    private fun pct(used: Int, limit: Int): String = "${((used * 100L + limit - 1) / limit).toInt()}%"
+    /** Rounded up, like the minutes, so a figure never reads lower than the limit's count. */
+    private fun pctOf(used: Int, limit: Int): Int = ((used * 100L + limit - 1) / limit).toInt()
 
     private fun minutes(seconds: Int): String = "${(seconds + 59) / 60}"
 
@@ -207,7 +303,7 @@ object GroqUsage {
         else -> model.substringAfterLast('/')
     }
 
-    private fun clock(ms: Long): String = SimpleDateFormat("H:mm", Locale.getDefault()).format(Date(ms))
+    private fun clock(ms: Long): String = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(ms))
 
     // ---- storage ---------------------------------------------------------------------
 
