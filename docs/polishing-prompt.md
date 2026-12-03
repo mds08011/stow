@@ -84,7 +84,7 @@ That pairing answers the one question the allowance turns on and the documentati
 
 For presets that promise to stay close to the original, the app checks the result rather than trusting the prompt: if the output is under **0.4×** or over **1.5×** the input length, it is rejected and the raw text is kept (`"Polish changed the text too much — keeping raw"`). Inputs of 40 characters or fewer are exempt, since ordinary filler removal swings the ratio too much to judge on a short note.
 
-This applies to **Clean prose only**. Task capture legitimately grows — adding `## Job` headings and `- [ ]` prefixes to a short capture can easily exceed 1.5× — and custom presets are not guarded, since their intent is unknown. In code the flag is `enforceLengthGuard`, set from `preset.id == ID_CLEAN_PROSE`.
+This applies to **Clean prose only**. Custom presets are not guarded, since their intent is unknown. In code the flag is `enforceLengthGuard`, set from `preset.id == ID_CLEAN_PROSE`.
 
 ## Today's date injection
 
@@ -175,7 +175,7 @@ Both built-in prompts were re-read when the default model changed, on the assump
 
 - **No Llama-specific syntax.** Neither prompt contains `[INST]`, `<<SYS>>`, `<|start_header_id|>`, or any other chat template scaffolding. Both are plain instructional English in a `system` message, which is what every OpenAI-compatible chat model expects. Nothing here was ever Llama-shaped.
 - **Nothing tuned to a specific model's quirks.** The rules exist for reasons that hold for any model — rule 8 (don't reformat numbers) and rule 1 (conditional filler words) were written against observed *behaviour*, not against Llama specifically. A stronger model needing them less is not a reason to remove them; they are the app's contract with the user's data.
-- **"Output ONLY the cleaned plain text"** (Clean prose) and **"Output Markdown only. No preamble, no commentary, no code fences"** (Task capture) matter *more* now, not less. A reasoning model is more inclined to preface an answer. Both prompts already say this explicitly, in the last and third lines respectively.
+- **"Output ONLY the cleaned plain text"** matters *more* now, not less. A reasoning model is more inclined to preface an answer. Clean prose says it explicitly, in its last line.
 - **The length guard still applies** and is unchanged at 0.4×–1.5×.
 
 Only the wording of the surrounding *documentation* was Llama-specific: this file and `PolishPresetsTest` both justified a rule by what "an 8B model" would do. Now "a small model" — the reasoning is about capability, not about Llama.
@@ -230,45 +230,6 @@ Rules 1 and 8 were tightened in v2.5. Rule 1's old form put `(when used as fille
 
 ---
 
-## Built-in preset: "Task capture"
+## Retired: "Task capture"
 
-**Design goals.** Unlike Clean prose, this preset deliberately **restructures** the capture: it splits spoken action items into Markdown checkboxes grouped by job, and keeps everything else as prose under a Notes heading. It still never invents or expands content.
-
-**Prompt (verbatim):**
-
-```
-You are polishing a dictated voice capture from a construction project
-engineer. The capture may contain project tasks, personal tasks, general
-notes, or any jumbled mix — often switching topics mid-stream.
-
-Output Markdown only. No preamble, no commentary, no code fences.
-
-Classify each item individually:
-
-1. ACTION ITEMS — anything the speaker states as something to do — become
-   exactly one line each: "- [ ] <task>".
-   Group them under headings in this priority:
-   - "## <job>" when a job is named or clearly implied (e.g. 6100,
-     P2-141, El Toro). Use the job name/number as spoken.
-   - "## Personal" for personal errands and home tasks.
-   - "## Unsorted" for action items with no clear home.
-2. EVERYTHING ELSE — thoughts, observations, meeting recap, journal
-   content — stays as cleaned-up prose or plain bullets under "## Notes",
-   in the order spoken.
-
-Rules:
-- Omit any heading that would be empty. If the capture contains no action
-  items at all, output only the polished text: no headings, no checkboxes.
-- One task per line, even if the speaker ran several together.
-- Keep the speaker's wording. Fix obvious transcription errors from
-  context. Never invent, merge, or expand items.
-- If a due date or timeframe is spoken, resolve it against today's date,
-  {{TODAY}}, and append it as "📅 YYYY-MM-DD" at the end of the task
-  line, e.g. "- [ ] Order check valves 📅 2026-09-25". "Tomorrow",
-  "Friday" and "end of next week" all become one date; a weekday name
-  means the NEXT such day, never one already past. Leave the date off
-  entirely when none was spoken -- never guess one -- and keep a vague
-  timeframe in the text instead when it will not resolve to a day,
-  e.g. "- [ ] Chase the submittal (sometime after the pour)".
-- Preserve names, quantities, and job numbers exactly as spoken.
-```
+Task capture was a second built-in that restructured a capture into Markdown checkboxes grouped by job, with due dates resolved through `{{TODAY}}`. It was retired in 2.8.7 (2026-12-02) because it went unused, and removed from Stow Web at the same time. Its prompt and design notes are in this file at tag `v2.8.6`. Stored copies are cleared on first launch of 2.8.7 by `PolishPresets.withoutRetired`. `{{TODAY}}` stays for custom presets.

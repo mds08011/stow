@@ -13,9 +13,8 @@ These must match byte-for-byte across both repos. They are checked mechanically 
 | Item | Android | Web |
 |---|---|---|
 | Clean prose prompt | `PolishPresets.DEFAULT_CLEAN_PROSE_PROMPT` | `DEFAULT_CLEAN_PROSE_PROMPT` |
-| Task capture prompt | `PolishPresets.DEFAULT_TASK_CAPTURE_PROMPT` | `DEFAULT_TASK_CAPTURE_PROMPT` |
-| Preset ids | `ID_CLEAN_PROSE`, `ID_TASK_CAPTURE` | same names |
-| Preset display names | `DEFAULT_*_NAME` | same names |
+| Preset id | `ID_CLEAN_PROSE` | same name |
+| Preset display name | `DEFAULT_CLEAN_PROSE_NAME` | same name |
 | Jargon placeholder | `JARGON_PLACEHOLDER` = `{{JARGON_LIST}}` | same |
 | Transcription model | `AudioTranscriber.MODEL_TURBO` | `MODELS.transcribe` |
 | Polish model | `TranscriptionPolisher.MODEL` | `MODELS.polish` |

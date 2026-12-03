@@ -4,6 +4,11 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.8.7] — 2026-12-02
+
+### Removed
+- **The Task capture preset is retired.** It went unused. Clean prose is now the only built-in. The stored copy is cleared on first launch, and if Task capture was selected, Clean prose takes its place. Custom presets are untouched, and `{{TODAY}}` still works in them. Stow Web drops it at the same time, and the shared-prompt check no longer compares it. The prompt is in `docs/polishing-prompt.md` at tag `v2.8.6`.
+
 ## [2.8.6] — 2026-12-02
 
 ### Changed

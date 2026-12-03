@@ -11,9 +11,10 @@ import java.util.UUID
 /**
  * Named, user-editable polish prompt presets.
  *
- * Stored as a JSON array in the shared "StowPrefs" preferences. Two presets are built in:
- * [ID_CLEAN_PROSE] (the original light-cleanup behaviour) and [ID_TASK_CAPTURE].
- * Built-ins can be renamed, edited, and reset to their defaults, but never deleted.
+ * Stored as a JSON array in the shared "StowPrefs" preferences. One preset is built in,
+ * [ID_CLEAN_PROSE] (the original light-cleanup behaviour). It can be renamed, edited and
+ * reset to its default, but never deleted. A second built-in, Task capture, was retired
+ * in 2.8.7 because it went unused; see [withoutRetired].
  *
  * The selected preset's [Preset.prompt] becomes the system message of the polish request;
  * the raw transcript is sent as the user message. See [buildSystemPrompt] for how the
@@ -22,7 +23,9 @@ import java.util.UUID
 object PolishPresets {
 
     const val ID_CLEAN_PROSE = "clean_prose"
-    const val ID_TASK_CAPTURE = "task_capture"
+
+    /** Task capture's id, kept only so [withoutRetired] can clear stored copies. */
+    private const val RETIRED_TASK_CAPTURE_ID = "task_capture"
 
     /** Optional placeholder letting a preset control where the Jargon Dictionary lands. */
     const val JARGON_PLACEHOLDER = "{{JARGON_LIST}}"
@@ -47,7 +50,7 @@ object PolishPresets {
         val prompt: String
     ) {
         val isBuiltIn: Boolean
-            get() = id == ID_CLEAN_PROSE || id == ID_TASK_CAPTURE
+            get() = id == ID_CLEAN_PROSE
     }
 
     // region Built-in defaults
@@ -82,49 +85,16 @@ object PolishPresets {
         |Output ONLY the cleaned plain text. No explanations, no quotes, no additional commentary.
     """.trimMargin()
 
-    const val DEFAULT_TASK_CAPTURE_NAME = "Task capture"
+    private fun defaultPreset(): Preset =
+        Preset(ID_CLEAN_PROSE, DEFAULT_CLEAN_PROSE_NAME, DEFAULT_CLEAN_PROSE_PROMPT)
 
-    val DEFAULT_TASK_CAPTURE_PROMPT = """
-        |You are polishing a dictated voice capture from a construction project
-        |engineer. The capture may contain project tasks, personal tasks, general
-        |notes, or any jumbled mix — often switching topics mid-stream.
-        |
-        |Output Markdown only. No preamble, no commentary, no code fences.
-        |
-        |Classify each item individually:
-        |
-        |1. ACTION ITEMS — anything the speaker states as something to do — become
-        |   exactly one line each: "- [ ] <task>".
-        |   Group them under headings in this priority:
-        |   - "## <job>" when a job is named or clearly implied (e.g. 6100,
-        |     P2-141, El Toro). Use the job name/number as spoken.
-        |   - "## Personal" for personal errands and home tasks.
-        |   - "## Unsorted" for action items with no clear home.
-        |2. EVERYTHING ELSE — thoughts, observations, meeting recap, journal
-        |   content — stays as cleaned-up prose or plain bullets under "## Notes",
-        |   in the order spoken.
-        |
-        |Rules:
-        |- Omit any heading that would be empty. If the capture contains no action
-        |  items at all, output only the polished text: no headings, no checkboxes.
-        |- One task per line, even if the speaker ran several together.
-        |- Keep the speaker's wording. Fix obvious transcription errors from
-        |  context. Never invent, merge, or expand items.
-        |- If a due date or timeframe is spoken, resolve it against today's date,
-        |  {{TODAY}}, and append it as "📅 YYYY-MM-DD" at the end of the task
-        |  line, e.g. "- [ ] Order check valves 📅 2026-09-25". "Tomorrow",
-        |  "Friday" and "end of next week" all become one date; a weekday name
-        |  means the NEXT such day, never one already past. Leave the date off
-        |  entirely when none was spoken -- never guess one -- and keep a vague
-        |  timeframe in the text instead when it will not resolve to a day,
-        |  e.g. "- [ ] Chase the submittal (sometime after the pour)".
-        |- Preserve names, quantities, and job numbers exactly as spoken.
-    """.trimMargin()
-
-    private fun defaultPreset(id: String): Preset = when (id) {
-        ID_TASK_CAPTURE -> Preset(ID_TASK_CAPTURE, DEFAULT_TASK_CAPTURE_NAME, DEFAULT_TASK_CAPTURE_PROMPT)
-        else -> Preset(ID_CLEAN_PROSE, DEFAULT_CLEAN_PROSE_NAME, DEFAULT_CLEAN_PROSE_PROMPT)
-    }
+    /**
+     * Drops presets that are no longer shipped. Task capture was seeded on every phone
+     * until 2.8.7 and could not be deleted, so the stored copy goes here, once. If it was
+     * the selected preset, [getSelected] falls back to Clean prose on its own.
+     */
+    internal fun withoutRetired(presets: List<Preset>): List<Preset> =
+        presets.filterNot { it.id == RETIRED_TASK_CAPTURE_ID }
 
     // endregion
 
@@ -174,21 +144,17 @@ object PolishPresets {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /**
-     * All presets, built-ins first. Seeds the built-ins on first use and restores either of
-     * them if storage was cleared or hand-edited, so the list is never missing a default.
+     * All presets, the built-in first. Seeds it on first use and restores it if storage
+     * was cleared or hand-edited, so the list is never missing a default.
      */
     @Synchronized
     fun getAll(context: Context): List<Preset> {
-        val stored = parse(prefs(context).getString(KEY_PRESETS, null)).toMutableList()
-        var changed = false
+        val parsed = parse(prefs(context).getString(KEY_PRESETS, null))
+        val stored = withoutRetired(parsed).toMutableList()
+        var changed = stored.size != parsed.size
 
         if (stored.none { it.id == ID_CLEAN_PROSE }) {
-            stored.add(0, defaultPreset(ID_CLEAN_PROSE))
-            changed = true
-        }
-        if (stored.none { it.id == ID_TASK_CAPTURE }) {
-            val after = stored.indexOfFirst { it.id == ID_CLEAN_PROSE } + 1
-            stored.add(after, defaultPreset(ID_TASK_CAPTURE))
+            stored.add(0, defaultPreset())
             changed = true
         }
         if (changed) save(context, stored)
@@ -234,10 +200,10 @@ object PolishPresets {
         return true
     }
 
-    /** Restores a built-in preset's original name and prompt. No-op for custom presets. */
+    /** Restores the built-in preset's original name and prompt. No-op for custom presets. */
     fun resetToDefault(context: Context, id: String): Preset? {
-        if (id != ID_CLEAN_PROSE && id != ID_TASK_CAPTURE) return null
-        val restored = defaultPreset(id)
+        if (id != ID_CLEAN_PROSE) return null
+        val restored = defaultPreset()
         val all = getAll(context).toMutableList()
         val index = all.indexOfFirst { it.id == id }
         if (index < 0) return null

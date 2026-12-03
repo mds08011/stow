@@ -8,7 +8,7 @@ These are the constraints the app is built around. A change that conflicts with 
 
 1. **Low friction above all.** The path from speech to clean text on the clipboard is the product. Every added tap needs to earn itself.
 2. **Free tier only.** Groq's free tier is a hard constraint, not a starting point. No paid APIs, no subscriptions, no usage that assumes a credit card.
-3. **Light-touch polish.** Polish removes fillers and fixes spelling, grammar and punctuation, with minimal rephrasing. It never expands, summarises, formalises, or invents. Presets that restructure (Task capture) still never add content that was not spoken.
+3. **Light-touch polish.** Polish removes fillers and fixes spelling, grammar and punctuation, with minimal rephrasing. It never expands, summarises, formalises, or invents. Custom presets that restructure still never add content that was not spoken.
 4. **Field-first.** Gloves, sunlight, marginal LTE, a phone in a pocket mid-upload. Reliability under those conditions beats features.
 5. **Simple enough to maintain.** One activity, plain `SharedPreferences`, hand-built JSON, no architecture frameworks. The app is maintained by a non-professional developer working with AI tools; the code has to stay legible to that workflow.
 
@@ -46,7 +46,6 @@ None of this is verifiable in CI. A general "record, transcribe, read the result
 | Kill Stow mid-upload → relaunch offers the recording back | v2.7 crash recovery | ⬜ |
 | A real 429 → Retry counts down and stays disabled | v2.7 rate-limit handling | ⬜ |
 | Polish a real note on `openai/gpt-oss-20b` | v2.8's whole point. Confirm the output still reads like Clean prose and does not arrive truncated — a reasoning model spends part of the token budget thinking | ⬜ |
-| Task capture on the new model | It restructures rather than cleans, so it exercises the longer generation path | ⬜ |
 | Put a junk id in **Settings → Polish model** | The failure dialog should name the junk id and the raw transcript should survive | ⬜ |
 | Quick Settings tile start/stop | Never exercised on a device. Android 14 restricts starting a microphone service from the background, and whether a tile tap is exempt is unconfirmed | ⬜ |
 | A note of 30 minutes or more uploads and transcribes | v2.8.4's timeout fix. The reason for the release | ⬜ |
@@ -96,7 +95,7 @@ Each of these has been considered and turned down. Reopening one means arguing a
 | Not doing | Why |
 |---|---|
 | **On-device transcription** (Whisper tiny, Vosk) | Contradicts the whole premise — the app exists so the phone does not run a model. Adds 40–100 MB to the APK and drains battery. |
-| **Summarisation, expansion, action-item extraction beyond Task capture** | Violates light-touch polish. A "summarise" button would be the first feature to break principle 3. |
+| **Summarisation, expansion, action-item extraction** | Violates light-touch polish. A "summarise" button would be the first feature to break principle 3. |
 | **Speaker diarisation** | Needs a larger model and a paid tier; solves a problem single-speaker field notes do not have. |
 | **Cloud sync / accounts / multi-device history** | Requires a backend and an account system. **Export all → share sheet** already covers cross-device access for free. |
 | **Paid Groq tier or alternate paid providers** | Breaks principle 2 outright. |

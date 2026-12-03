@@ -1119,8 +1119,8 @@ class MainActivity : AppCompatActivity() {
             apiKey = apiKey,
             systemPrompt = systemPrompt,
             model = getPolishModel(),
-            // Only Clean prose promises to stay close to the original length. Task capture
-            // restructures into headings and checkboxes and legitimately grows.
+            // Only Clean prose promises to stay close to the original length. A custom
+            // preset may restructure the text and legitimately grow it.
             enforceLengthGuard = preset.id == PolishPresets.ID_CLEAN_PROSE,
             onSuccess = { polished ->
                 // Save auto-polish results before touching the UI, so a screen rotation or

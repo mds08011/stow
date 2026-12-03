@@ -73,24 +73,6 @@ class PolishPresetsTest {
     }
 
     @Test
-    fun `the built-in task capture preset asks for today and emits ISO dates`() {
-        // Built from the shipped prompt constant: getAll() needs a Context, and the
-        // property under test is the prompt text, not how it is stored.
-        val taskCapture = PolishPresets.Preset(
-            PolishPresets.ID_TASK_CAPTURE,
-            PolishPresets.DEFAULT_TASK_CAPTURE_NAME,
-            PolishPresets.DEFAULT_TASK_CAPTURE_PROMPT,
-        )
-        val prompt = PolishPresets.buildSystemPrompt(taskCapture, "", LocalDate.of(2026, 9, 21))
-
-        // The date and weekday have to reach the model, or every spoken deadline is guesswork.
-        assertTrue(prompt.contains("2026-09-21 (Monday)"))
-        assertFalse(prompt.contains(PolishPresets.TODAY_PLACEHOLDER))
-        // The emoji form is what the Obsidian plugin reads a due date from.
-        assertTrue(prompt.contains("📅 YYYY-MM-DD"))
-    }
-
-    @Test
     fun `every preset carries the transport note`() {
         for (jargon in listOf("", "MGD")) {
             for (preset in listOf(plain, withPlaceholder)) {
@@ -105,7 +87,7 @@ class PolishPresetsTest {
     @Test
     fun `built in presets are flagged and custom ones are not`() {
         assertTrue(PolishPresets.Preset(PolishPresets.ID_CLEAN_PROSE, "n", "p").isBuiltIn)
-        assertTrue(PolishPresets.Preset(PolishPresets.ID_TASK_CAPTURE, "n", "p").isBuiltIn)
+        assertFalse(PolishPresets.Preset("task_capture", "n", "p").isBuiltIn)
         assertFalse(PolishPresets.Preset("some-uuid", "n", "p").isBuiltIn)
     }
 
@@ -121,24 +103,11 @@ class PolishPresetsTest {
     }
 
     @Test
-    fun `task capture default emits markdown checkboxes`() {
-        val prompt = PolishPresets.DEFAULT_TASK_CAPTURE_PROMPT
+    fun `retired task capture is dropped and everything else kept`() {
+        val custom = PolishPresets.Preset("some-uuid", "Mine", "p")
+        val clean = PolishPresets.Preset(PolishPresets.ID_CLEAN_PROSE, "Clean prose", "p")
+        val stored = listOf(clean, PolishPresets.Preset("task_capture", "Task capture", "p"), custom)
 
-        assertTrue(prompt.contains("Output Markdown only."))
-        assertTrue(prompt.contains("- [ ] <task>"))
-        assertTrue(prompt.contains("## Personal"))
-        assertTrue(prompt.contains("## Unsorted"))
-        assertTrue(prompt.contains("## Notes"))
-    }
-
-    @Test
-    fun `task capture prompt starts and ends as authored`() {
-        val prompt = PolishPresets.DEFAULT_TASK_CAPTURE_PROMPT
-
-        assertTrue(prompt.startsWith("You are polishing a dictated voice capture"))
-        assertEquals(
-            "- Preserve names, quantities, and job numbers exactly as spoken.",
-            prompt.trimEnd().lines().last()
-        )
+        assertEquals(listOf(clean, custom), PolishPresets.withoutRetired(stored))
     }
 }

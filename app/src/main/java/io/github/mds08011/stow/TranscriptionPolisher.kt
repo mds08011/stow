@@ -35,7 +35,7 @@ class TranscriptionPolisher(
      *   deprecation is a settings change rather than an app update; defaults to [MODEL].
      * @param enforceLengthGuard reject output that is wildly shorter or longer than the input.
      *   Only meaningful for light-cleanup presets — a preset that restructures the text
-     *   (Task capture, say) legitimately changes length and must not set this.
+     *   (a custom one that adds headings, say) legitimately changes length and must not set this.
      */
     fun polish(
         rawText: String,
