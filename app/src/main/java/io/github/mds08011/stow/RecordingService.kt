@@ -221,7 +221,7 @@ class RecordingService : Service() {
             status == 413 ->
                 "Recording is too large for Groq to accept (limit ~25 MB)."
             status == 429 ->
-                "Groq rate limit reached. The audio was kept — retry when the timer runs out."
+                "Groq rate limit reached on both Whisper models. The audio was kept — retry when the timer runs out."
             status >= 500 ->
                 "Groq had a server error ($status). The audio was kept; try again shortly."
             else ->
@@ -988,7 +988,19 @@ class RecordingService : Service() {
         sendAudioToGroq(File(first.path), first.durationSeconds)
     }
 
-    private fun sendAudioToGroq(file: File, durationSeconds: Int, attempt: Int = 0) {
+    /**
+     * Sends one recording. [model] is null for a fresh send, and the model is then chosen
+     * from the usage count (see [GroqUsage.chooseModel]): turbo, or large when turbo is
+     * out, or the other way round. The network retry keeps the model it had. A 429 tries
+     * the other model once, [switched], before the recording goes back in the queue.
+     */
+    private fun sendAudioToGroq(
+        file: File,
+        durationSeconds: Int,
+        attempt: Int = 0,
+        model: String? = null,
+        switched: Boolean = false
+    ) {
         acquireUploadWakeLock()
 
         if (!isNetworkAvailable()) {
@@ -1010,15 +1022,26 @@ class RecordingService : Service() {
             return
         }
 
-        // Shared with the re-transcribe path so the two cannot drift apart. Building it
-        // can throw, for instance on a key with a character a header cannot carry, and
-        // an exception here would otherwise leave the run marked as in flight for good.
+        val chosen = model ?: try {
+            GroqUsage.chooseModel(this, durationSeconds).also { choice ->
+                choice.reason?.let { android.util.Log.i(TAG, "sending to ${choice.model}: $it") }
+            }.model
+        } catch (e: Exception) {
+            // The usage store is a convenience; a fault in it never blocks a note.
+            android.util.Log.w(TAG, "model choice failed", e)
+            AudioTranscriber.MODEL_TURBO
+        }
+
+        // Shared with the re-transcribe path so the two cannot drift apart, and the same
+        // for both models: jargon goes in as the prompt either way. Building it can throw,
+        // for instance on a key with a character a header cannot carry, and an exception
+        // here would otherwise leave the run marked as in flight for good.
         val request = try {
             AudioTranscriber.buildRequest(
                 file = file,
                 apiKey = apiKey,
                 jargon = jargon,
-                model = AudioTranscriber.MODEL_TURBO
+                model = chosen
             )
         } catch (e: Exception) {
             failUpload(file, durationSeconds, "Error: could not build the request. Check the API key in Settings.")
@@ -1032,7 +1055,7 @@ class RecordingService : Service() {
                 // has to stay alive to make the second attempt.
                 if (attempt == 0) {
                     mainHandler.postDelayed({
-                        sendAudioToGroq(file, durationSeconds, attempt = 1)
+                        sendAudioToGroq(file, durationSeconds, attempt = 1, model = chosen, switched = switched)
                     }, RETRY_DELAY_MILLIS)
                     return
                 }
@@ -1054,29 +1077,58 @@ class RecordingService : Service() {
                     return
                 }
 
+                val rateLimited = response.code == 429
+                val wait = if (response.isSuccessful) 0L else retryAfterSeconds(
+                    response.header("retry-after"),
+                    responseBody,
+                    response.code
+                )
+
                 // Before anything can fail the upload: a 429's headers are worth keeping
-                // too. Charged when Groq answered 200, whether or not the body parses.
+                // too, and so is its wait, which keeps the next note off this model.
+                // Charged when Groq answered 200, whether or not the body parses.
                 try {
                     GroqUsage.record(
                         this@RecordingService,
-                        AudioTranscriber.MODEL_TURBO,
+                        chosen,
                         response.headers,
                         success = response.isSuccessful,
-                        audioSeconds = durationSeconds
+                        audioSeconds = durationSeconds,
+                        refusedForSeconds = if (rateLimited) wait else 0
                     )
                 } catch (e: Exception) {
                     android.util.Log.w(TAG, "usage record failed", e)
                 }
 
                 if (!response.isSuccessful || responseBody == null) {
+                    // A rate limit is per model, so the other one may well take it. Once,
+                    // and not to a model Groq has already refused and not yet freed.
+                    if (rateLimited && !switched) {
+                        val other = GroqUsage.otherWhisper(chosen)
+                        val otherRefused = try {
+                            GroqUsage.isRefused(this@RecordingService, other)
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (!otherRefused) {
+                            android.util.Log.i(TAG, "429 from $chosen, trying $other")
+                            sendAudioToGroq(file, durationSeconds, model = other, switched = true)
+                            return
+                        }
+                    }
                     // Keep the audio: a 429 or a transient 5xx is worth retrying by hand,
-                    // but not before the server says a retry could succeed.
-                    val wait = retryAfterSeconds(
-                        response.header("retry-after"),
-                        responseBody,
-                        response.code
-                    )
-                    failUpload(file, durationSeconds, describeApiError(response.code, responseBody), wait)
+                    // but not before the server says a retry could succeed. After a 429
+                    // that is when either model frees, since the retry goes to that one.
+                    val countdown = if (rateLimited) {
+                        try {
+                            GroqUsage.secondsUntilAnyWhisperFree(this@RecordingService)
+                        } catch (e: Exception) {
+                            0L
+                        }.takeIf { it > 0 } ?: wait
+                    } else {
+                        wait
+                    }
+                    failUpload(file, durationSeconds, describeApiError(response.code, responseBody), countdown)
                     return
                 }
 
@@ -1102,7 +1154,8 @@ class RecordingService : Service() {
                         avgLogprob = parsed.avgLogprob,
                         maxNoSpeechProb = parsed.maxNoSpeechProb,
                         maxCompressionRatio = parsed.maxCompressionRatio,
-                        audioPath = file.absolutePath
+                        audioPath = file.absolutePath,
+                        model = chosen
                     )
                 } catch (e: Exception) {
                     // Nothing was saved, so the recording goes back in the queue.

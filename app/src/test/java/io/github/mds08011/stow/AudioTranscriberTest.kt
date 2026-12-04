@@ -57,6 +57,30 @@ class AudioTranscriberTest {
         )
     }
 
+    /** The value of one form field, read back out of the multipart body. */
+    private fun field(model: String, jargon: String, name: String): String? {
+        val body = AudioTranscriber.buildRequest(file, "test-key", jargon, model).body as okhttp3.MultipartBody
+        return (0 until body.size).firstNotNullOfOrNull { i ->
+            val part = body.part(i)
+            val disposition = part.headers?.get("Content-Disposition").orEmpty()
+            if (!disposition.contains("name=\"$name\"")) return@firstNotNullOfOrNull null
+            okio.Buffer().also { part.body.writeTo(it) }.readUtf8()
+        }
+    }
+
+    /**
+     * A note can now go to either model without asking, so the jargon dictionary has to
+     * reach both exactly as typed, or a fallback note quietly loses its vocabulary.
+     */
+    @Test
+    fun `the fallback model gets the same jargon prompt`() {
+        val jargon = "MGD, clarifier, P2-141"
+
+        assertEquals(jargon, field(AudioTranscriber.MODEL_TURBO, jargon, "prompt"))
+        assertEquals(jargon, field(AudioTranscriber.MODEL_LARGE, jargon, "prompt"))
+        assertEquals(AudioTranscriber.MODEL_LARGE, field(AudioTranscriber.MODEL_LARGE, jargon, "model"))
+    }
+
     @Test
     fun `model identifiers are the expected Groq names`() {
         assertEquals("whisper-large-v3-turbo", AudioTranscriber.MODEL_TURBO)

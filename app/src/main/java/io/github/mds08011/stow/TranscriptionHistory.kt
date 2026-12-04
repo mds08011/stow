@@ -55,8 +55,16 @@ object TranscriptionHistory {
          * The recording this note came from, retained for a while so a bad transcription
          * can be re-run or shared. The file may be gone — check before offering it.
          */
-        val audioPath: String? = null
+        val audioPath: String? = null,
+        /**
+         * The Whisper model that produced [rawText]. Null for entries predating 2.8.8,
+         * all of which were turbo, and for text that never came from a recording.
+         */
+        val model: String? = null
     ) {
+
+        /** "Whisper turbo" or "Whisper large", or null when not recorded. */
+        fun modelLabel(): String? = model?.takeIf { it.isNotBlank() }?.let { GroqUsage.label(it) }
 
         /**
          * A short reason this transcription is probably unreliable, or null.
@@ -120,6 +128,7 @@ object TranscriptionHistory {
             }
             sb.append(" ---\n")
             formattedRoute()?.let { sb.append("[Mic] ").append(it).append("\n") }
+            modelLabel()?.let { sb.append("[Model] ").append(it).append("\n") }
             sb.append(displayText().trim()).append("\n")
             if (!polishedText.isNullOrBlank() && polishedText != rawText) {
                 sb.append("\n[Raw]\n").append(rawText.trim()).append("\n")
@@ -143,7 +152,8 @@ object TranscriptionHistory {
         avgLogprob: Double? = null,
         maxNoSpeechProb: Double? = null,
         maxCompressionRatio: Double? = null,
-        audioPath: String? = null
+        audioPath: String? = null,
+        model: String? = null
     ): Entry? {
         val raw = rawText.trim()
         if (raw.isBlank()) return null
@@ -159,7 +169,8 @@ object TranscriptionHistory {
             avgLogprob = avgLogprob,
             maxNoSpeechProb = maxNoSpeechProb,
             maxCompressionRatio = maxCompressionRatio,
-            audioPath = audioPath?.takeIf { it.isNotBlank() }
+            audioPath = audioPath?.takeIf { it.isNotBlank() },
+            model = model?.takeIf { it.isNotBlank() }
         )
         val entries = loadEntries(context).toMutableList()
         entries.add(0, entry)
@@ -354,6 +365,7 @@ object TranscriptionHistory {
             entry.maxNoSpeechProb?.let { put("maxNoSpeechProb", it) }
             entry.maxCompressionRatio?.let { put("maxCompressionRatio", it) }
             entry.audioPath?.let { put("audioPath", it) }
+            entry.model?.let { put("model", it) }
         }
     }
 
@@ -387,7 +399,8 @@ object TranscriptionHistory {
                         null
                     } else {
                         obj.optString("audioPath").takeIf { it.isNotBlank() }
-                    }
+                    },
+                    model = if (obj.isNull("model")) null else obj.optString("model").takeIf { it.isNotBlank() }
                 )
             )
         }

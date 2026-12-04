@@ -58,6 +58,7 @@ Also expected to stay aligned, but **not** yet machine-checked:
 | Upload retry after failure | ✅ | ✅ staged retry | **Shared** — Web retries per stage, Android re-uploads |
 | Recording survives a crash | ✅ v2.7 | ✅ IndexedDB | **Shared** — ported from Web |
 | Rate-limit countdown | ✅ v2.7 | ✅ | **Shared** — ported from Web |
+| Whisper model fallback on audio limits | ✅ v2.8.8 | ❌ | **Portable**. Web would need per-model usage counts. The shared default (`MODEL_TURBO` ↔ `MODELS.transcribe`) is unchanged, and Android picks large per note when turbo is out |
 | Route/mic reporting | ✅ v2.6 | ❌ | **Android only** — browsers do not expose this |
 | Bluetooth headset mic | ❌ | ❌ | **Declined on Android**, impossible on web — both record from the device mic |
 | Transcription quality warnings | ✅ v2.6 | ❌ | **Portable** — Web would need `verbose_json` |

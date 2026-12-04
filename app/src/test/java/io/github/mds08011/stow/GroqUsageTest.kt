@@ -12,6 +12,7 @@ class GroqUsageTest {
     private val hour = 60 * min
     private val clock: (Long) -> String = { "+${(it - t0) / min}m" }
     private val turbo = AudioTranscriber.MODEL_TURBO
+    private val large = AudioTranscriber.MODEL_LARGE
     private val chat = TranscriptionPolisher.MODEL
 
     private fun state() = mutableMapOf<String, GroqUsage.ModelState>()
@@ -24,8 +25,12 @@ class GroqUsageTest {
         success: Boolean = true,
         limit: String? = null,
         remaining: String? = null,
-        reset: String? = null
-    ) = GroqUsage.apply(s, model, at, success, audio, limit, remaining, reset)
+        reset: String? = null,
+        refusedForMs: Long = 0
+    ) = GroqUsage.apply(s, model, at, success, audio, limit, remaining, reset, refusedForMs)
+
+    private fun refuse(s: MutableMap<String, GroqUsage.ModelState>, model: String, at: Long, forMs: Long) =
+        call(s, model, at, success = false, refusedForMs = forMs)
 
     @Test
     fun parsesGroqResetDurations() {
@@ -40,15 +45,16 @@ class GroqUsageTest {
     private fun compact(s: Map<String, GroqUsage.ModelState>, now: Long) = GroqUsage.compact(s, now, clock)
 
     @Test
-    fun matchesTheScreenshotCaseHighestFirst() {
+    fun showsBothWhisperModelsThenRequests() {
         // 1 Dec, 5:41 PM: 25 min of audio this hour over 8 notes, 8 polishes.
         val s = state()
         repeat(8) { call(s, turbo, t0 + it * 5 * min, audio = 25 * 60 / 8) }
         repeat(8) { call(s, chat, t0 + it * 5 * min) }
         val (text, level) = compact(s, t0 + 40 * min)
         assertEquals(
-            "Audio this hour 84% · today 21% · drops +60m\n" +
-                "Polish 8% · Transcribe 8%\n" +
+            "Turbo hour 84% · day 21% · drops +60m\n" +
+                "Large hour 0% · day 0%\n" +
+                "Requests: Polish 8% · Turbo 8%\n" +
                 "Updated +35m",
             text
         )
@@ -63,16 +69,16 @@ class GroqUsageTest {
         call(s, turbo, t0 + 2 * hour, audio = 6 * 60)     // 6 min, an hour later
         val (text, _) = compact(s, t0 + 2 * hour + min)
         // Only the last call is inside the hour; all three are inside the day.
-        assertTrue(text, text.startsWith("Audio this hour 20% · today 18%\n"))
-        assertTrue(text, text.contains("Transcribe 3%"))
+        assertTrue(text, text.startsWith("Turbo hour 20% · day 18%\n"))
+        assertTrue(text, text.contains("Requests: Turbo 3%"))
     }
 
     @Test
-    fun aQuietHourLeavesTheDayWithItsFullLabel() {
+    fun aQuietHourReadsZeroForTheHour() {
         val s = state()
         call(s, turbo, t0, audio = 12 * 60)
         val (text, _) = compact(s, t0 + 2 * hour)
-        assertTrue(text, text.startsWith("Audio today 10%\n"))
+        assertTrue(text, text.startsWith("Turbo hour 0% · day 10%\n"))
     }
 
     @Test
@@ -103,7 +109,7 @@ class GroqUsageTest {
     fun beforeTheCutoverGroqsOldLimitStaysInTheDetail() {
         val s = state()
         call(s, chat, t0, limit = "1000", remaining = "940", reset = "1h")
-        assertTrue(compact(s, t0 + min).first.startsWith("Polish 1%\n"))
+        assertTrue(compact(s, t0 + min).first.startsWith("Requests: Polish 1%\n"))
         val detail = GroqUsage.detail(s, t0 + min, clock)
         assertTrue(detail, detail.contains("Requests: 1 of 100 in 24 h, Stow only"))
         assertTrue(detail, detail.contains("Groq says 940 of 1000 requests left, all apps"))
@@ -114,7 +120,7 @@ class GroqUsageTest {
         val s = state()
         call(s, chat, t0, limit = "100", remaining = "20", reset = "6h")
         val (text, _) = compact(s, t0 + min)
-        assertTrue(text, text.startsWith("Polish 80% · drops +360m\n"))
+        assertTrue(text, text.startsWith("Requests: Polish 80% · drops +360m\n"))
         assertTrue(GroqUsage.detail(s, t0 + min, clock).contains("80 of 100 today, all apps (Groq)"))
     }
 
@@ -122,7 +128,7 @@ class GroqUsageTest {
     fun anExpiredHeaderFallsBackToStowsCount() {
         val s = state()
         call(s, chat, t0, limit = "100", remaining = "37", reset = "10m")
-        assertTrue(compact(s, t0 + hour).first.startsWith("Polish 1%\n"))
+        assertTrue(compact(s, t0 + hour).first.startsWith("Requests: Polish 1%\n"))
     }
 
     @Test
@@ -140,6 +146,129 @@ class GroqUsageTest {
         val back = GroqUsage.decode(GroqUsage.encode(s))
         assertEquals(compact(s, t0 + 2 * min), compact(back, t0 + 2 * min))
         assertEquals(GroqUsage.detail(s, t0 + 2 * min, clock), GroqUsage.detail(back, t0 + 2 * min, clock))
+    }
+
+    // ---- choosing the model --------------------------------------------------------
+
+    @Test
+    fun aNoteGoesToTurboWhenTurboHasRoom() {
+        val s = state()
+        call(s, turbo, t0, audio = 20 * 60)
+        assertEquals(GroqUsage.Choice(turbo, null), GroqUsage.choose(s, 5 * 60, t0 + min))
+    }
+
+    @Test
+    fun aNoteThatWouldPassTurbosHourGoesToLarge() {
+        // The 12/3 case: Turbo near the hourly limit, Large barely used.
+        val s = state()
+        call(s, turbo, t0, audio = 25 * 60)
+        call(s, large, t0, audio = 60)
+        val choice = GroqUsage.choose(s, 6 * 60, t0 + 10 * min)
+        assertEquals(large, choice.model)
+        assertTrue(choice.reason!!, choice.reason!!.contains("hourly"))
+    }
+
+    @Test
+    fun aNoteThatWouldPassTurbosDayGoesToLarge() {
+        val s = state()
+        // 115 minutes spread over the morning, none of it in the last hour.
+        repeat(5) { call(s, turbo, t0 + it * hour, audio = 23 * 60) }
+        val choice = GroqUsage.choose(s, 6 * 60, t0 + 6 * hour)
+        assertEquals(large, choice.model)
+        assertTrue(choice.reason!!, choice.reason!!.contains("daily"))
+    }
+
+    @Test
+    fun theTenSecondMinimumCountsTowardTheLimit() {
+        val s = state()
+        call(s, turbo, t0, audio = 30 * 60 - 5)
+        assertEquals(large, GroqUsage.choose(s, 3, t0 + min).model)
+    }
+
+    @Test
+    fun andTheOtherWayRoundWhenLargeIsOut() {
+        val s = state()
+        call(s, large, t0, audio = 29 * 60)
+        assertEquals(turbo, GroqUsage.choose(s, 2 * 60, t0 + min, preferred = large).model)
+    }
+
+    @Test
+    fun aModelGroqRefusedIsAvoidedUntilTheWaitRunsOut() {
+        val s = state()
+        refuse(s, turbo, t0, forMs = 5 * min)
+        assertEquals(large, GroqUsage.choose(s, 60, t0 + min).model)
+        assertEquals(turbo, GroqUsage.choose(s, 60, t0 + 6 * min).model)
+    }
+
+    @Test
+    fun aSuccessClearsTheRefusal() {
+        val s = state()
+        refuse(s, turbo, t0, forMs = 10 * min)
+        call(s, turbo, t0 + min, audio = 30)
+        assertNull(s.getValue(turbo).refusedUntil)
+        assertEquals(turbo, GroqUsage.choose(s, 60, t0 + 2 * min).model)
+    }
+
+    @Test
+    fun whenBothAreOverByCountTurboStillGetsIt() {
+        // Stow's count is not Groq's, so the note goes somewhere and Groq decides.
+        val s = state()
+        call(s, turbo, t0, audio = 28 * 60)
+        call(s, large, t0, audio = 28 * 60)
+        assertEquals(turbo, GroqUsage.choose(s, 5 * 60, t0 + min).model)
+    }
+
+    @Test
+    fun whenBothAreOverAModelGroqHasNotRefusedGoesFirst() {
+        val s = state()
+        call(s, large, t0, audio = 28 * 60)
+        refuse(s, turbo, t0, forMs = 10 * min)
+        assertEquals(large, GroqUsage.choose(s, 5 * 60, t0 + min).model)
+    }
+
+    @Test
+    fun whenGroqRefusedBothTheOneFreedFirstGetsIt() {
+        val s = state()
+        refuse(s, turbo, t0, forMs = 10 * min)
+        refuse(s, large, t0, forMs = 3 * min)
+        assertEquals(large, GroqUsage.choose(s, 60, t0 + min).model)
+        assertEquals(120L, GroqUsage.untilAnyWhisperFree(s, t0 + min))
+    }
+
+    @Test
+    fun theCountdownIsZeroWhileEitherModelIsFree() {
+        val s = state()
+        refuse(s, turbo, t0, forMs = 10 * min)
+        assertEquals(0L, GroqUsage.untilAnyWhisperFree(s, t0 + min))
+    }
+
+    @Test
+    fun otherWhisperSwapsTheTwo() {
+        assertEquals(large, GroqUsage.otherWhisper(turbo))
+        assertEquals(turbo, GroqUsage.otherWhisper(large))
+    }
+
+    // ---- showing a refusal ---------------------------------------------------------
+
+    @Test
+    fun aRefusedModelReadsOutUntilAndTurnsTheBlockRed() {
+        val s = state()
+        refuse(s, turbo, t0, forMs = 5 * min)
+        val (text, level) = compact(s, t0 + min)
+        assertTrue(text, text.startsWith("Turbo hour 0% · day 0% · out until +5m\nLarge hour 0% · day 0%"))
+        assertEquals(GroqUsage.Level.OVER, level)
+        val detail = GroqUsage.detail(s, t0 + min, clock)
+        assertTrue(detail, detail.contains("Groq refused it. Notes go to Whisper large until +5m"))
+    }
+
+    @Test
+    fun aRefusalSurvivesStorageAndExpires() {
+        val s = state()
+        refuse(s, large, t0, forMs = 5 * min)
+        val back = GroqUsage.decode(GroqUsage.encode(s))
+        assertEquals(t0 + 5 * min, back.getValue(large).refusedUntil)
+        GroqUsage.prune(back, t0 + 6 * min)
+        assertNull(back.getValue(large).refusedUntil)
     }
 
     @Test

@@ -928,12 +928,15 @@ class MainActivity : AppCompatActivity() {
     private fun showResultUi() {
         showingResult = true
         // Name the variant on screen — without this there is no way to tell raw from
-        // polished once the text is in the editable field.
-        tvResultLabel.text = if (resultShowsPolished) {
-            "Result — polished (editable)"
-        } else {
-            "Result — raw (editable)"
-        }
+        // polished once the text is in the editable field — and the Whisper model, since
+        // a note goes to large when turbo is at its limit.
+        val variant = if (resultShowsPolished) "polished" else "raw"
+        val model = lastHistoryEntryId
+            ?.let { TranscriptionHistory.getById(this, it) }
+            ?.modelLabel()
+            ?.let { " · $it" }
+            .orEmpty()
+        tvResultLabel.text = "Result — $variant$model (editable)"
         resultHeaderRow.visibility = View.VISIBLE
         resultActionRow.visibility = View.VISIBLE
         setStatus("")
@@ -1384,9 +1387,10 @@ class MainActivity : AppCompatActivity() {
         fun labelsFor(entries: List<TranscriptionHistory.Entry>): List<String> {
             return entries.map { entry ->
                 val duration = entry.formattedDuration()?.let { " · $it" }.orEmpty()
+                val model = entry.model?.let { " · ${GroqUsage.shortLabel(it).lowercase(Locale.getDefault())}" }.orEmpty()
                 val badge = if (!entry.polishedText.isNullOrBlank()) " · polished" else ""
                 val warning = entry.qualityWarning()?.let { " · ⚠ $it" }.orEmpty()
-                "${entry.formattedTimestamp()}$duration$badge$warning\n${entry.preview(90)}"
+                "${entry.formattedTimestamp()}$duration$model$badge$warning\n${entry.preview(90)}"
             }
         }
 
@@ -1470,11 +1474,13 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(meta)
 
-        // Which microphone produced this note — the answer to "why is this transcript bad?"
-        entry.formattedRoute()?.let { route ->
+        // Which model and microphone produced this note — the answer to "why is this
+        // transcript bad?"
+        val source = listOfNotNull(entry.modelLabel(), entry.formattedRoute())
+        if (source.isNotEmpty()) {
             container.addView(
                 TextView(this).apply {
-                    text = route
+                    text = source.joinToString(" · ")
                     textSize = 12f
                     setTextColor(0xFF888888.toInt())
                 }
@@ -1652,7 +1658,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val models = arrayOf(
-            AudioTranscriber.MODEL_TURBO to "whisper-large-v3-turbo (current)",
+            AudioTranscriber.MODEL_TURBO to "whisper-large-v3-turbo (the usual model)",
             AudioTranscriber.MODEL_LARGE to "whisper-large-v3 (slower, more accurate)"
         )
 
@@ -1667,19 +1673,27 @@ class MainActivity : AppCompatActivity() {
                     jargon = getJargon().orEmpty(),
                     model = model,
                     onResponse = { response ->
+                        // A 429 here also keeps the next recording off this model. The
+                        // re-transcription itself never switches: the user chose it.
+                        val refusedFor = if (response.code == 429) {
+                            RecordingService.retryAfterSeconds(response.header("retry-after"), null, 429)
+                        } else {
+                            0L
+                        }
                         GroqUsage.record(
                             applicationContext,
                             model,
                             response.headers,
                             success = response.isSuccessful,
-                            audioSeconds = entry.durationSeconds ?: 0
+                            audioSeconds = entry.durationSeconds ?: 0,
+                            refusedForSeconds = refusedFor
                         )
                         runOnUiThread { if (!isFinishing && !isDestroyed) refreshUsage() }
                     },
                     onSuccess = { parsed ->
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            showRetranscribeComparison(entry, parsed, models[which].second)
+                            showRetranscribeComparison(entry, parsed, model, models[which].second)
                         }
                     },
                     onError = { error ->
@@ -1698,6 +1712,7 @@ class MainActivity : AppCompatActivity() {
     private fun showRetranscribeComparison(
         entry: TranscriptionHistory.Entry,
         parsed: TranscriptionResponse.Parsed,
+        model: String,
         modelLabel: String
     ) {
         val density = resources.displayMetrics.density
@@ -1722,7 +1737,7 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
 
-        container.addView(label("Current"))
+        container.addView(label("Current" + entry.modelLabel()?.let { " — $it" }.orEmpty()))
         container.addView(bodyText(entry.rawText))
         container.addView(label("New — $modelLabel"))
         container.addView(bodyText(parsed.text))
@@ -1746,8 +1761,8 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Re-transcription")
             .setView(ScrollView(this).apply { addView(container) })
             .setPositiveButton("Replace") { _, _ ->
-                // Only the raw text and its statistics change; polish stays the user's.
-                val updated = candidate.copy(rawText = parsed.text)
+                // Only the raw text, its statistics and its model change; polish stays the user's.
+                val updated = candidate.copy(rawText = parsed.text, model = model)
                 TranscriptionHistory.update(this, updated)
                 Toast.makeText(this, "Transcription replaced", Toast.LENGTH_SHORT).show()
                 showHistoryDetail(updated)

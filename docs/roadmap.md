@@ -55,6 +55,9 @@ None of this is verifiable in CI. A general "record, transcribe, read the result
 | Airplane mode, record two notes, reconnect, **Retry 2 uploads** | v2.8.4: both reach History, the second opens on screen | ⬜ |
 | Upgrade from 2.8.3 with a failed upload waiting | v2.8.4: Retry still offers it | ⬜ |
 | **Share audio** on a note recorded with 2.8.4 | Recordings moved folders, and sharing goes through a new FileProvider path | ⬜ |
+| A note when Turbo's hour is past 25 minutes goes to Large | v2.8.8: the result label and History say **Whisper large**, the usage block shows both models | ⬜ |
+| A real 429 on Turbo sends the note to Large without a prompt | v2.8.8. Only a real refusal shows it. Check the History row says large and the usage block reads `Turbo … out until` | ⬜ |
+| Jargon terms come through on a Large note | v2.8.8: same prompt on both models | ⬜ |
 | Launcher icon against other home-screen icons | Geometry is correct; visual weight is a judgement call | ⬜ |
 
 ### 3. Tune the quality thresholds against real recordings

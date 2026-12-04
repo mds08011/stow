@@ -4,6 +4,24 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.8.8] — 2026-12-04
+
+Groq's Free limits start on 12/14, at 30 minutes of audio an hour and 2 hours a day per Whisper model. On 12/3 Stow sent 82 minutes to turbo and almost nothing to large. This release spends large's allowance when turbo's runs out. The build passes and the unit tests pass, and the device checks are listed in [docs/roadmap.md](docs/roadmap.md).
+
+### Added
+- **A note goes to Whisper large when turbo is out, with no prompt.** Before each upload Stow adds the note's audio, at Groq's 10-second minimum, to turbo's rolling hour and day. If either would go past its limit and large has room, the note goes to `whisper-large-v3`. The rule works the same the other way round. It applies from install, not from 12/14, so the switch gets tried on the phone before the limits start.
+- **A rate-limit error tries the other model once.** If Groq answers 429, the same recording goes straight to the other Whisper model. Only if that fails too does the audio go to the Retry queue. Stow also remembers how long Groq said to wait and keeps notes off that model until then, which catches audio Stow's count can't see, such as other apps on the same key. The Retry countdown runs until the first of the two models frees up.
+- **Each note says which model transcribed it.** The result label reads `Result — raw · Whisper large (editable)`. The History row says `turbo` or `large`, and the note detail and exports name the model. Notes from before 2.8.8 show none. **Re-transcribe → Replace** records the model you picked.
+
+### Changed
+- **The usage block has a line per Whisper model**, in the same order every time: `Turbo hour 84% · day 21% · drops 6:02 PM`, `Large hour 0% · day 3%`, then `Requests: Polish 8% · Turbo 8%` and `Updated 5:41 PM`. Both model lines show once either model has been used, because together they say where the next note goes. A model Groq refused reads `out until` a time, and the block turns red. 2.8.6 sorted the lines highest first. With two models the fixed order reads faster.
+- The Jargon Dictionary is sent as the prompt to both models, through the same request builder, and a test checks that the fallback request carries it unchanged. Polish doesn't depend on the transcription model.
+
+### Not in this release
+- **Re-transcribe never switches models.** It is an A/B comparison, and the model you pick is the one used.
+- **A note over 30 minutes** is past the hourly limit on either model. It goes to turbo, and Groq decides.
+- **Stow Web and Stow for iOS** still send every note to turbo. The shared model id is unchanged, so the parity check is unaffected.
+
 ## [2.8.7] — 2026-12-02
 
 ### Removed

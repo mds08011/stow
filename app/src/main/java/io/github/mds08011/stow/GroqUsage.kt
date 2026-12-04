@@ -28,6 +28,11 @@ import java.util.Locale
  *
  * Groq documents the request headers for chat. Whether Whisper responses carry them is
  * not documented; the first Whisper call settles it, and the line says so either way.
+ *
+ * The limits are per model, so Whisper turbo and Whisper large each have their own 30
+ * minutes an hour and 2 hours a day. [chooseModel] uses that: a note goes to turbo unless
+ * Stow's count says turbo would go past a limit, or Groq refused turbo and the wait it
+ * gave has not run out, and then it goes to large. The same holds the other way round.
  */
 object GroqUsage {
 
@@ -50,7 +55,13 @@ object GroqUsage {
         val audio: MutableList<Pair<Long, Int>> = mutableListOf(),
         var header: HeaderSnapshot? = null,
         /** A response arrived with no request headers. Only meaningful when [header] is null. */
-        var headersAbsentAt: Long? = null
+        var headersAbsentAt: Long? = null,
+        /**
+         * Groq refused this model with a 429 and said to wait until then. Cleared by the
+         * next success or once it passes. Groq reports no audio use, so this is the only
+         * sign of a limit Stow's own count missed, such as audio from another app.
+         */
+        var refusedUntil: Long? = null
     )
 
     data class HeaderSnapshot(
@@ -65,7 +76,8 @@ object GroqUsage {
     /**
      * Records one response from Groq. Headers are kept from every response, a 429
      * included, because they are always sent. The request and its audio count only when
-     * [success], since a refused request is not charged.
+     * [success], since a refused request is not charged. [refusedForSeconds] is the wait
+     * Groq gave with a 429; the model is avoided for that long.
      */
     fun record(
         context: Context,
@@ -73,6 +85,7 @@ object GroqUsage {
         headers: Headers,
         success: Boolean,
         audioSeconds: Int = 0,
+        refusedForSeconds: Long = 0,
         now: Long = System.currentTimeMillis()
     ) {
         val raw = headers.names()
@@ -85,7 +98,8 @@ object GroqUsage {
                 state, model, now, success, audioSeconds,
                 limit = headers["x-ratelimit-limit-requests"],
                 remaining = headers["x-ratelimit-remaining-requests"],
-                reset = headers["x-ratelimit-reset-requests"]
+                reset = headers["x-ratelimit-reset-requests"],
+                refusedForMs = refusedForSeconds * 1000
             )
             save(context, state)
         }
@@ -99,9 +113,15 @@ object GroqUsage {
         audioSeconds: Int,
         limit: String?,
         remaining: String?,
-        reset: String?
+        reset: String?,
+        refusedForMs: Long = 0
     ) {
         val m = state.getOrPut(model.trim()) { ModelState() }
+        if (success) {
+            m.refusedUntil = null
+        } else if (refusedForMs > 0) {
+            m.refusedUntil = now + refusedForMs
+        }
         val lim = limit?.trim()?.toIntOrNull()
         val rem = remaining?.trim()?.toIntOrNull()
         if (lim != null && rem != null) {
@@ -120,8 +140,92 @@ object GroqUsage {
         state.values.forEach { m ->
             m.calls.removeAll { now - it >= DAY_MS }
             m.audio.removeAll { now - it.first >= DAY_MS }
+            if (m.refusedUntil?.let { it <= now } == true) m.refusedUntil = null
         }
     }
+
+    // ---- choosing a Whisper model ----------------------------------------------------
+
+    /** The Whisper model a note goes to, and why it is not the usual one, for the log. */
+    data class Choice(val model: String, val reason: String?)
+
+    /** Turbo for large and large for turbo. Anything else is treated as turbo. */
+    fun otherWhisper(model: String): String =
+        if (model == AudioTranscriber.MODEL_TURBO) AudioTranscriber.MODEL_LARGE else AudioTranscriber.MODEL_TURBO
+
+    fun chooseModel(
+        context: Context,
+        audioSeconds: Int,
+        preferred: String = AudioTranscriber.MODEL_TURBO,
+        now: Long = System.currentTimeMillis()
+    ): Choice = synchronized(this) {
+        val state = load(context)
+        prune(state, now)
+        choose(state, audioSeconds, now, preferred)
+    }
+
+    /** True while Groq's last 429 for [model] still applies. */
+    fun isRefused(context: Context, model: String, now: Long = System.currentTimeMillis()): Boolean =
+        synchronized(this) { refusedUntil(load(context)[model], now) != null }
+
+    /**
+     * Seconds until either Whisper model may be sent to again by Groq's word: 0 when one
+     * of them was not refused. The Retry countdown uses this after both models said no,
+     * because the next retry goes to whichever frees up first.
+     */
+    fun secondsUntilAnyWhisperFree(context: Context, now: Long = System.currentTimeMillis()): Long =
+        synchronized(this) { untilAnyWhisperFree(load(context), now) }
+
+    internal fun untilAnyWhisperFree(state: Map<String, ModelState>, now: Long): Long {
+        val waits = WHISPER_MODELS.map { m -> refusedUntil(state[m], now)?.let { it - now } ?: 0L }
+        return (waits.minOrNull() ?: 0L).let { (it + 999) / 1000 }
+    }
+
+    /**
+     * [preferred] unless it is out and the other model is not. A model is out when Groq
+     * refused it and the wait has not passed, or when this note would take it past 30
+     * minutes in the rolling hour or 2 hours in the rolling day by Stow's count. When
+     * both are out the note still goes somewhere, because Stow's count misses the
+     * windows Groq actually uses: the preferred model unless Groq refused it, and
+     * failing that, whichever Groq frees first. A 429 from there is handled by the
+     * caller's switch to the other model.
+     */
+    internal fun choose(
+        state: Map<String, ModelState>,
+        audioSeconds: Int,
+        now: Long,
+        preferred: String = AudioTranscriber.MODEL_TURBO
+    ): Choice {
+        val other = otherWhisper(preferred)
+        val whyNotPreferred = whyOut(state[preferred], audioSeconds, now)
+            ?: return Choice(preferred, null)
+        val whyNotOther = whyOut(state[other], audioSeconds, now)
+        val because = "${label(preferred)} $whyNotPreferred"
+        if (whyNotOther == null) return Choice(other, because)
+        val both = "$because, ${label(other)} $whyNotOther"
+        val preferredRefused = refusedUntil(state[preferred], now)
+        val otherRefused = refusedUntil(state[other], now)
+        return when {
+            preferredRefused == null -> Choice(preferred, both)
+            otherRefused == null -> Choice(other, both)
+            otherRefused < preferredRefused -> Choice(other, both)
+            else -> Choice(preferred, both)
+        }
+    }
+
+    /** Why [m] cannot take [audioSeconds] more, or null when it can. */
+    private fun whyOut(m: ModelState?, audioSeconds: Int, now: Long): String? {
+        if (m == null) return null
+        if (refusedUntil(m, now) != null) return "refused by Groq"
+        val billed = maxOf(audioSeconds, MIN_BILLED_AUDIO_SECONDS)
+        val hour = m.audio.filter { now - it.first < HOUR_MS }.sumOf { it.second }
+        if (hour + billed > NEW_AUDIO_SECONDS_PER_HOUR) return "at its hourly audio limit"
+        val day = m.audio.filter { now - it.first < DAY_MS }.sumOf { it.second }
+        if (day + billed > NEW_AUDIO_SECONDS_PER_DAY) return "at its daily audio limit"
+        return null
+    }
+
+    private fun refusedUntil(m: ModelState?, now: Long): Long? = m?.refusedUntil?.takeIf { it > now }
 
     /** Groq's reset values look like `2m59.56s`, `7.66s`, `1h2m` or `250ms`. */
     internal fun parseDuration(value: String?): Long? {
@@ -164,37 +268,47 @@ object GroqUsage {
         }
 
     /**
-     * The block on the main screen: one line per kind of limit, the highest percentage
-     * first, percentages only, and one "Updated" time. A line at [WARN_PERCENT] or more
-     * also says when its worst figure next falls.
+     * The block on the main screen, percentages only:
+     *
+     *     Turbo hour 84% · day 21% · drops 6:02 PM
+     *     Large hour 0% · day 3%
+     *     Requests: Polish 8% · Turbo 8%
+     *     Updated 5:41 PM
+     *
+     * Both Whisper models get a line once either has been used, in that order every time,
+     * because a note can go to either and the pair is what says where the next one goes.
+     * A line at [WARN_PERCENT] or more says when its worst figure next falls, and a model
+     * Groq refused says until when instead. The requests line shows only what was used.
      */
     internal fun compact(
         state: Map<String, ModelState>,
         now: Long,
         clock: (Long) -> String
     ): Pair<String, Level> {
-        val whisper = state.filterKeys(::isWhisper).values
+        val whisperUsed = WHISPER_MODELS.any { model ->
+            state[model]?.let { it.audio.isNotEmpty() || it.calls.isNotEmpty() || refusedUntil(it, now) != null } == true
+        }
+        val audioLines = if (whisperUsed) {
+            WHISPER_MODELS.map { audioLine(shortLabel(it), state[it], now, clock) }
+        } else {
+            emptyList()
+        }
+
         val chat = state.filterKeys { !isWhisper(it) }.values
-
-        val audioHour = whisper.map { audioQuota(it, now, HOUR_MS, NEW_AUDIO_SECONDS_PER_HOUR) }.maxBy0()
-        val audioDay = whisper.map { audioQuota(it, now, DAY_MS, NEW_AUDIO_SECONDS_PER_DAY) }.maxBy0()
         val polish = chat.map { requestQuota(it, now) }.maxBy0()
-        val transcribe = whisper.map { requestQuota(it, now) }.maxBy0()
+        val requests = line(
+            listOf(Part("Requests: Polish", "Polish", polish)) +
+                WHISPER_MODELS.map { model ->
+                    val name = shortLabel(model)
+                    Part("Requests: $name", name, state[model]?.let { requestQuota(it, now) })
+                },
+            clock
+        )
 
-        val lines = listOfNotNull(
-            line(listOf(
-                Part("Audio this hour", "this hour", audioHour),
-                Part("Audio today", "today", audioDay)
-            ), clock),
-            line(listOf(
-                Part("Polish", "Polish", polish),
-                Part("Transcribe", "Transcribe", transcribe)
-            ), clock)
-        ).sortedByDescending { it.first }
-
+        val lines = audioLines + listOfNotNull(requests)
         if (lines.isEmpty()) return "Groq: nothing used today" to Level.NORMAL
 
-        val top = lines.first().first
+        val top = lines.maxOf { it.first }
         val level = when {
             top >= 100 -> Level.OVER
             top >= WARN_PERCENT -> Level.WARN
@@ -208,12 +322,32 @@ object GroqUsage {
         return text to level
     }
 
+    /** One Whisper model's audio line, zeros included. A refusal counts as 100%. */
+    private fun audioLine(
+        name: String,
+        m: ModelState?,
+        now: Long,
+        clock: (Long) -> String
+    ): Pair<Int, String> {
+        val hour = m?.let { audioQuota(it, now, HOUR_MS, NEW_AUDIO_SECONDS_PER_HOUR) } ?: Quota(0, null)
+        val day = m?.let { audioQuota(it, now, DAY_MS, NEW_AUDIO_SECONDS_PER_DAY) } ?: Quota(0, null)
+        val worst = if (hour.percent >= day.percent) hour else day
+        val refused = refusedUntil(m, now)
+        val tail = when {
+            refused != null -> " · out until ${clock(refused)}"
+            worst.percent >= WARN_PERCENT && worst.dropsAt != null -> " · drops ${clock(worst.dropsAt)}"
+            else -> ""
+        }
+        val score = if (refused != null) maxOf(100, worst.percent) else worst.percent
+        return score to "$name hour ${hour.percent}% · day ${day.percent}%$tail"
+    }
+
     /** One part of a line: its label when it leads, its label after a " · ", its figure. */
     private data class Part(val lead: String, val follow: String, val quota: Quota?)
 
     /**
      * Joins the non-zero parts of one line. The first part shown takes its full label, so
-     * "Audio today 21%" when nothing was sent this hour, not "today 21%".
+     * "Requests: Turbo 8%" when nothing was polished, not "Turbo 8%".
      */
     private fun line(parts: List<Part>, clock: (Long) -> String): Pair<Int, String>? {
         val shown = parts.filter { (it.quota?.percent ?: 0) > 0 }
@@ -264,7 +398,9 @@ object GroqUsage {
         now: Long,
         clock: (Long) -> String
     ): String {
-        val active = state.filter { it.value.calls.isNotEmpty() || it.value.header != null }
+        val active = state.filter {
+            it.value.calls.isNotEmpty() || it.value.header != null || refusedUntil(it.value, now) != null
+        }
         if (active.isEmpty()) return "Nothing sent to Groq in the last 24 hours."
         val blocks = active.toSortedMap().map { (model, m) ->
             val rows = mutableListOf<String>()
@@ -281,12 +417,16 @@ object GroqUsage {
                 rows += "Audio: ${minutes(hour)} of 30 min this hour, ${minutes(day)} of 120 min in 24 h, Stow only"
             }
             m.header?.let { rows += "Groq says ${it.remaining} of ${it.limit} requests left, all apps, at ${clock(it.at)}" }
+            refusedUntil(m, now)?.let { rows += "Groq refused it. Notes go to ${label(otherWhisper(model))} until ${clock(it)}" }
             if (m.header == null && m.headersAbsentAt != null) rows += "Groq sent no request count"
             "${label(model)}\n" + rows.joinToString("\n") { "  $it" }
         }
         val notes = "Limits are Groq's Free tier from 12/14: 100 requests a day per model, " +
             "and for Whisper 30 min of audio an hour and 2 h a day. Groq reports no audio use, " +
-            "so audio is Stow's count only, at 10 s minimum per note. Windows are rolling."
+            "so audio is Stow's count only, at 10 s minimum per note. Windows are rolling. " +
+            "A note goes to Whisper turbo unless this note would take it past an audio limit " +
+            "or Groq refused it, and then to Whisper large, and the other way round. If Groq " +
+            "refuses the model a note went to, Stow tries the other one once."
         return (blocks + notes).joinToString("\n\n")
     }
 
@@ -296,6 +436,15 @@ object GroqUsage {
     private fun minutes(seconds: Int): String = "${(seconds + 59) / 60}"
 
     private fun isWhisper(model: String) = model.startsWith("whisper", ignoreCase = true)
+
+    private val WHISPER_MODELS = listOf(AudioTranscriber.MODEL_TURBO, AudioTranscriber.MODEL_LARGE)
+
+    /** "Turbo" or "Large", for the main-screen block and history rows. */
+    fun shortLabel(model: String): String = when (model) {
+        AudioTranscriber.MODEL_TURBO -> "Turbo"
+        AudioTranscriber.MODEL_LARGE -> "Large"
+        else -> model.substringAfterLast('/')
+    }
 
     internal fun label(model: String): String = when (model) {
         AudioTranscriber.MODEL_TURBO -> "Whisper turbo"
@@ -331,6 +480,7 @@ object GroqUsage {
                     })
                 }
                 m.headersAbsentAt?.let { put("headersAbsentAt", it) }
+                m.refusedUntil?.let { put("refusedUntil", it) }
             })
         }
     }.toString()
@@ -358,6 +508,7 @@ object GroqUsage {
                 )
             }
             if (o.has("headersAbsentAt")) m.headersAbsentAt = o.getLong("headersAbsentAt")
+            if (o.has("refusedUntil")) m.refusedUntil = o.getLong("refusedUntil")
             out[model] = m
         }
         return out

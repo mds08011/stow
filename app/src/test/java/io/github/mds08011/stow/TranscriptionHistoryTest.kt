@@ -23,10 +23,11 @@ class TranscriptionHistoryTest {
         avgLogprob: Double? = null,
         maxNoSpeechProb: Double? = null,
         maxCompressionRatio: Double? = null,
-        audioPath: String? = null
+        audioPath: String? = null,
+        model: String? = null
     ) = TranscriptionHistory.Entry(
         id, timestampMillis, durationSeconds, rawText, polishedText, routeLabel, routeSampleRate,
-        avgLogprob, maxNoSpeechProb, maxCompressionRatio, audioPath
+        avgLogprob, maxNoSpeechProb, maxCompressionRatio, audioPath, model
     )
 
     // region JSON round-trip
@@ -190,6 +191,38 @@ class TranscriptionHistoryTest {
 
         assertNull(restored[0].audioPath)
         assertNull(restored[1].audioPath)
+    }
+
+    @Test
+    fun `round trip preserves the model`() {
+        val original = listOf(entry(model = AudioTranscriber.MODEL_LARGE))
+
+        val restored = TranscriptionHistory.parseJson(TranscriptionHistory.serializeEntries(original))
+
+        assertEquals(original, restored)
+        assertEquals("Whisper large", restored[0].modelLabel())
+    }
+
+    @Test
+    fun `entries written before 2_8_8 have no model and no model label`() {
+        val restored = TranscriptionHistory.parseJson(
+            """[{"id":"a","timestampMillis":1,"durationSeconds":null,"rawText":"x",
+                 "polishedText":null},
+                {"id":"b","timestampMillis":2,"durationSeconds":null,"rawText":"y",
+                 "polishedText":null,"model":" "}]"""
+        )
+
+        assertNull(restored[0].model)
+        assertNull(restored[0].modelLabel())
+        assertNull(restored[1].model)
+        assertFalse(restored[0].toExportBlock().contains("[Model]"))
+    }
+
+    @Test
+    fun `export names the model when known`() {
+        val block = entry(model = AudioTranscriber.MODEL_TURBO).toExportBlock()
+
+        assertTrue(block, block.contains("[Model] Whisper turbo\n"))
     }
 
     // endregion
