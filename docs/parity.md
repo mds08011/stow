@@ -2,7 +2,7 @@
 
 Two apps, one idea: [Stow](https://github.com/mds08011/stow) on Android, [Stow Web](https://github.com/mds08011/stow-web) as a static page for iPad and iPhone. This is the single source of truth for what they share, where they deliberately differ, and how divergence is prevented.
 
-**Lockstep is not the goal.** Background recording is impossible in a web page; a Quick Settings tile is meaningless there. Meanwhile Stow Web has crash recovery and a rate-limit countdown Android lacks. Forcing feature parity would mean either building things that cannot exist or suppressing good platform work.
+**Lockstep is not the goal.** Background recording is impossible in a web page; a Quick Settings tile is meaningless there. Stow Web had crash recovery and a rate-limit countdown first, and Android ported both in v2.7. Forcing feature parity would mean either building things that cannot exist or suppressing good platform work.
 
 The actual goal is narrower: **things that are supposed to be identical are provably identical, and everything else differs on purpose rather than by accident.**
 
@@ -32,7 +32,7 @@ Also expected to stay aligned, but **not** yet machine-checked:
 
 - Polish failure behaviour — a failed polish never yields partial or empty text; it reports why and leaves the raw transcript standing. Both sides now reject a `finish_reason == "length"` truncation, an error envelope arriving on a `200`, and an empty or missing message body, and both name the rejected model and point at the Polish model setting. Adopted on Web 2026-08-20.
 - Jargon semantics — appended to the preset prompt, or substituted at `{{JARGON_LIST}}` if present; also sent as the Whisper biasing prompt.
-- Daily usage wording and the 8 h / 28 800 s free-tier figure, so the two meters read interchangeably.
+- The usage meter's limits: Groq's Free tier from 2026-12-14, 100 requests a day per model, and for Whisper 30 minutes of audio an hour and 2 hours a day, at 10 s minimum per request, warning at 75%. Stow Web's `USAGE_LIMITS` and Android's `GroqUsage` constants carry the same figures (Web since 2026-12-02). Android 2.8.8 shows a line per Whisper model because it can send a note to either, and Web, which sends only to turbo, does not.
 - Transcription request shape: `language=en`, `temperature=0`, and `prompt` omitted entirely when the jargon dictionary is empty.
 
 > ⚠️ **Two open divergences in how the polish request is assembled.** Noticed 2026-08-20 while fixing the model. Both are pre-existing — neither was introduced by the v2.8 work, and neither is caught by the checker, which compares the prompt *constants* rather than the assembled system message.
@@ -45,7 +45,7 @@ Also expected to stay aligned, but **not** yet machine-checked:
 | Capability | Android | Web | Intent |
 |---|---|---|---|
 | Record → transcribe → polish | ✅ | ✅ | **Shared** |
-| Polish presets, editable, two built-ins | ✅ | ✅ | **Shared** |
+| Polish presets, editable, one built-in (Clean prose) | ✅ | ✅ | **Shared** |
 | Jargon dictionary | ✅ | ✅ | **Shared** |
 | Daily free-tier usage meter | ✅ | ✅ | **Shared** — Web counts per-device only |
 | Local history | ✅ JSON file | ✅ `localStorage`, 50 cap | **Shared intent**, different storage |

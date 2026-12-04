@@ -77,8 +77,6 @@ Roughly in value order. See [assessment-2026-07.md](assessment-2026-07.md) for t
 | Item | Notes |
 |---|---|
 | Screenshots in the README | **Deprioritised 2026-07-30** — documentation for prospective users, and there are none. Shot list ready in `screenshots/` if that changes |
-| Legacy launcher icon below API 26 | Either add PNG fallbacks or raise `minSdk` to 26 |
-| Dated result-field background | `@android:drawable/edit_text` is a Holo 9-patch; renders poorly in dark mode |
 | Encrypted API key storage | Judged not worth the dependency; README wording corrected instead |
 
 ### 4. Changing anything shared with Stow Web

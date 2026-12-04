@@ -51,7 +51,7 @@ _Captures pending — see [screenshots/README.md](screenshots/README.md) for the
 | Doc | Contents |
 |-----|----------|
 | [docs/ui-flow.md](docs/ui-flow.md) | How a recording becomes text: state diagram, who owns each transition, error branches |
-| [docs/polishing-prompt.md](docs/polishing-prompt.md) | Polish preset system, both built-in prompts verbatim, request parameters, failure behaviour |
+| [docs/polishing-prompt.md](docs/polishing-prompt.md) | Polish preset system, the built-in prompt verbatim, request parameters, failure behaviour |
 | [docs/release-signing.md](docs/release-signing.md) | One-time keystore and GitHub Secrets setup for releases |
 | [docs/roadmap.md](docs/roadmap.md) | Principles, what is planned, and what has been deliberately declined |
 | [docs/parity.md](docs/parity.md) | What this app shares with [Stow Web](https://github.com/mds08011/stow-web), where they deliberately differ, and how drift is caught |

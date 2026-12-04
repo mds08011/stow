@@ -125,8 +125,8 @@ This means user-authored presets get jargon support automatically without having
 ## Preset management
 
 - Presets are stored as a JSON array in `SharedPreferences` (`StowPrefs` → `polish_presets`); the last-used preset id is in `selected_polish_preset`.
-- The two built-ins are seeded on first use and re-created if storage is cleared, so the list is never missing a default.
-- Built-ins may be renamed, edited, and **reset** to their shipped text; they cannot be deleted. Custom presets can be deleted.
+- The built-in, Clean prose, is seeded on first use and re-created if storage is cleared, so the list is never missing a default.
+- The built-in may be renamed, edited, and **reset** to its shipped text, but never deleted. Custom presets can be deleted.
 - The selected preset is used by manual **Polish**, by auto-polish (which has no UI moment of its own), and by **Re-polish** in history.
 - Because presets are stored per-install, changing a built-in default in a future version does **not** reach anyone who already has it saved. They keep their copy until they use **Reset**.
 
