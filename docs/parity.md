@@ -107,6 +107,23 @@ None of it was caught, because the only check ran weekly from the repo where the
 2. If the divergence is deliberate, update the tables above — an entry here is what turns "broken" into "decided".
 3. If a shared Kotlin file is renamed or split, update `KT_FILES` in the checker.
 
+## Stow for iOS
+
+[Stow for iOS](https://github.com/mds08011/stow-ios) keeps no hand copy of the shared contract. `scripts/android-shared.py` generates `StowCore/Sources/StowCore/AndroidShared.swift` from `PolishPresets.kt`, `TranscriptionPolisher.kt` and `AudioTranscriber.kt`, found by file name like the Web checker. It covers the Clean prose prompt, id and name, the `{{JARGON_LIST}}` and `{{TODAY}}` placeholders, `(none)`, the appended jargon block, both transcript markers, `TRANSPORT_NOTE`, the user-message lead, the polish model and `MODEL_TURBO`, the reasoning settings, temperature, the token budget and the three length-guard numbers.
+
+Its "Android parity" workflow (`parity.yml`) regenerates the file against stow `main` on every push and on Mondays at 07:11 UTC, and fails on any difference. It also fingerprints the Kotlin functions iOS ports by hand: `buildSystemPrompt`, `polish`, `describePolishError`, `informativeBody`, `errorMessage`, `maxTokensFor`, `describeTokenCap`, `formatRateLimit` and `isReasoningModel`. Any edit to them, comments included, turns that check red until stow-ios ports it. That is by design. Tell the stow-ios session when one lands.
+
+| Capability | iOS | Notes |
+|---|---|---|
+| Polish presets, Clean prose built in | ✅ | **Shared**, from Android 2.8.7 |
+| Raw / polished toggle, auto-polish | ✅ | **Shared** |
+| Manual polish | ✅ | **Differs**: shows and copies the polished text at once, with no Use polished / Use raw step, because the toggle undoes it |
+| Length guard, Clean prose only | ✅ | **Shared** |
+| Usage meter | ✅ | **Shared** limits, as Android 2.8.7's single block |
+| Whisper fallback to large | ❌ | **Not ported**, decided 2026-12-04 |
+| Background recording and upload, quality warnings, retained audio, history search | ✅ | **Shared** |
+| Edit result in place, export all | ❌ | **Not yet** |
+
 ## Roadmaps
 
 Each repo keeps its own, because most work is platform-specific:
