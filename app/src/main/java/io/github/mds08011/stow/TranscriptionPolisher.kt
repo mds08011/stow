@@ -154,7 +154,7 @@ class TranscriptionPolisher(
                     }
                     val choice = choices.getJSONObject(0)
                     val message = choice.optJSONObject("message")
-                    val polished = message?.optString("content").orEmpty().trim()
+                    val polished = stringOrEmpty(message, "content").trim()
                     // The token cap is tested before emptiness, and the order is the whole
                     // point. A reasoning model can spend the entire budget thinking and
                     // return finish_reason=length with no content at all — which is the
@@ -188,6 +188,17 @@ class TranscriptionPolisher(
     }
 
     companion object {
+        /**
+         * The string at [key], or "" when it is missing or JSON null. Android's built-in
+         * org.json returns the four letters "null" from optString on a JSON null, unlike
+         * the org.json the unit tests run against. A reply with "content": null, which a
+         * reasoning model can send when it spends the budget thinking, was therefore read
+         * as the text "null": "cut off" instead of "thinking", or a note polished to
+         * "null". Found by the stow-ios port, 2026-12-04.
+         */
+        internal fun stringOrEmpty(obj: JSONObject?, key: String): String =
+            if (obj == null || obj.isNull(key)) "" else obj.optString(key)
+
         /**
          * Default polish model — what the Settings field is prefilled with, and what an
          * empty field falls back to. Shared with Stow Web as `MODELS.polish`; see
@@ -252,9 +263,8 @@ class TranscriptionPolisher(
         private fun errorMessage(body: String?): String? {
             if (body.isNullOrBlank()) return null
             return try {
-                JSONObject(body).optJSONObject("error")
-                    ?.optString("message")
-                    ?.takeIf { it.isNotBlank() }
+                stringOrEmpty(JSONObject(body).optJSONObject("error") ?: return null, "message")
+                    .takeIf { it.isNotBlank() }
             } catch (e: Exception) {
                 null
             }

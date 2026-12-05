@@ -83,6 +83,17 @@ class RecordingService : Service() {
         const val EXTRA_BATCH_COUNT = "EXTRA_BATCH_COUNT"
         /** Epoch millis before which a retry would just burn another rate-limit slot. */
         const val PREF_FAILED_RETRY_AT = "failed_retry_at"
+        /**
+         * Whether the last failure is one that sending again could fix by itself: no
+         * signal, a dropped connection, a rate limit or a server error. Not a rejected
+         * key or a file too large, which would only fail again. Read by the screen
+         * before it sends the queue on its own.
+         */
+        const val PREF_FAILED_AUTO_SEND = "failed_auto_send"
+        /** On ACTION_RETRY_UPLOAD: send without taking over the screen. See [quietRun]. */
+        const val EXTRA_QUIET = "EXTRA_QUIET"
+        /** On STATE_QUIET_DONE: true when the run stopped on a failure. */
+        const val EXTRA_FAILED = "EXTRA_FAILED"
 
         /**
          * Set the moment recording stops, before the first upload attempt. Survives the
@@ -118,6 +129,16 @@ class RecordingService : Service() {
         private var liveAccumulatedMillis = 0L
         @Volatile
         private var liveSegmentStartElapsed = 0L
+        /**
+         * This run was started by the screen on its own, when signal came back, not by a
+         * tap. It never takes over the screen or the clipboard: the notes go to History
+         * and the screen hears [STATE_QUIET_DONE]. A recording that stops meanwhile makes
+         * the run an ordinary one, because that note is one the user is waiting for.
+         * Read by the screen so that coming back mid-run leaves the result where it is.
+         */
+        @Volatile
+        var quietRun = false
+            private set
         @Volatile
         var liveRouteLabel: String? = null
             private set
@@ -295,6 +316,8 @@ class RecordingService : Service() {
         const val STATE_LOADING = "ACTION_RECORDING_STOPPED"
         const val STATE_SUCCESS = "ACTION_RECORDING_SUCCESS"
         const val STATE_ERROR = "ACTION_RECORDING_ERROR"
+        /** A quiet run is over. EXTRA_TEXT is the error when EXTRA_FAILED, else unset. */
+        const val STATE_QUIET_DONE = "STATE_QUIET_DONE"
         const val STATE_STOPPED = "STATE_STOPPED"
         const val STATE_PAUSED = "STATE_PAUSED"
         const val STATE_RESUMED = "STATE_RESUMED"
@@ -342,7 +365,7 @@ class RecordingService : Service() {
                     apiKey = intent.getStringExtra(EXTRA_API_KEY) ?: ""
                     jargon = intent.getStringExtra(EXTRA_JARGON) ?: ""
                     deferClipboard = intent.getBooleanExtra(EXTRA_DEFER_CLIPBOARD, false)
-                    retryUpload()
+                    retryUpload(quiet = intent.getBooleanExtra(EXTRA_QUIET, false))
                 }
             }
             // A stop, pause or resume that found nothing to act on, for instance from a
@@ -699,6 +722,7 @@ class RecordingService : Service() {
             // beside the first is what used to let one of them stop the service under
             // the other.
             val joined = synchronized(chainLock) {
+                quietRun = false
                 if (uploadInFlight) {
                     val item = UploadQueue.Item(
                         file.absolutePath,
@@ -774,7 +798,12 @@ class RecordingService : Service() {
      * marker for the same file: a clean failure is a known state, and a recording must
      * not be offered as both a retry and an unfinished recording.
      */
-    private fun recordUploadFailure(file: File, durationSeconds: Int, retryAfterSeconds: Long = 0) {
+    private fun recordUploadFailure(
+        file: File,
+        durationSeconds: Int,
+        retryAfterSeconds: Long = 0,
+        autoSend: Boolean? = false
+    ) {
         if (!file.exists()) return
         val prefs = prefs()
         val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
@@ -786,6 +815,9 @@ class RecordingService : Service() {
         } else {
             edit.remove(PREF_FAILED_RETRY_AT)
         }
+        // Null keeps what the last failure said: a recording too large to send says
+        // nothing about the others waiting, which a quiet run sends without it.
+        autoSend?.let { edit.putBoolean(PREF_FAILED_AUTO_SEND, it) }
         edit.apply()
     }
 
@@ -805,10 +837,12 @@ class RecordingService : Service() {
         file: File,
         durationSeconds: Int,
         message: String,
-        retryAfterSeconds: Long = 0
+        retryAfterSeconds: Long = 0,
+        /** Sending again later could succeed with nobody fixing anything. Null: no change. */
+        autoSend: Boolean? = false
     ) {
         // On the calling thread, at once: the audio is on record and the run is over.
-        recordUploadFailure(file, durationSeconds, retryAfterSeconds)
+        recordUploadFailure(file, durationSeconds, retryAfterSeconds, autoSend)
         val landed = runSuccesses
         synchronized(chainLock) {
             retryRun.clear()
@@ -831,6 +865,17 @@ class RecordingService : Service() {
                 // interrupted. MainActivity shows the reason with the next result or
                 // on its next return, and the Retry button will be there.
                 liveLastError = earlier + message
+            } else if (quietRun) {
+                // Nobody asked for this run, so its failure does not take the screen.
+                // The Retry button is still there, and the toast says why.
+                // Away from the screen, no notification either: the reason waits for the
+                // next return, like any failure the screen missed.
+                quietRun = false
+                if (prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                    sendQuietDone(failed = true, text = earlier + message)
+                } else {
+                    liveLastError = earlier + message
+                }
             } else {
                 broadcastState(STATE_ERROR, earlier + message)
                 // With Stow in front, the screen already says it. Otherwise this is the
@@ -935,10 +980,14 @@ class RecordingService : Service() {
      * Sends everything in the queue, front first, one upload at a time. Each note is
      * saved to history as it lands. Only the last one is handed to the screen.
      */
-    private fun retryUpload() {
+    private fun retryUpload(quiet: Boolean = false) {
         // Already sending. A second run over the same files would upload the one in
         // flight twice. The service is in the foreground already, so returning is safe.
-        if (uploadInFlight) return
+        // A quiet request still hears back, so the screen drops its "Sending" line.
+        if (uploadInFlight) {
+            if (quiet) sendQuietDone(failed = false)
+            return
+        }
         // The failure it reported is being acted on.
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .cancel(FAILED_NOTIFICATION_ID)
@@ -964,7 +1013,11 @@ class RecordingService : Service() {
         val present = UploadQueue.update(prefs) { queue -> queue.filter { File(it.path).exists() } }
         if (present.isEmpty()) {
             prefs.edit().remove(PREF_FAILED_RETRY_AT).apply()
-            if (!isRecording) broadcastState(STATE_ERROR, "Saved audio is no longer available")
+            if (quiet) {
+                sendQuietDone(failed = false)
+            } else if (!isRecording) {
+                broadcastState(STATE_ERROR, "Saved audio is no longer available")
+            }
             stopIfIdle()
             return
         }
@@ -973,6 +1026,14 @@ class RecordingService : Service() {
         // to hold up the ones that can. If nothing else is waiting it goes first anyway,
         // and sendAudioToGroq reports why.
         val sendable = present.filter { File(it.path).length() <= MAX_UPLOAD_BYTES }
+        if (quiet && sendable.isEmpty()) {
+            // Only recordings too large to send are waiting. Sending one without a tap
+            // would only fail again, so it is left for a tap, which says why.
+            prefs.edit().putBoolean(PREF_FAILED_AUTO_SEND, false).apply()
+            sendQuietDone(failed = false)
+            stopIfIdle()
+            return
+        }
         val run = if (sendable.isEmpty()) present.take(1) else sendable
         val first = run.first()
         synchronized(chainLock) {
@@ -980,11 +1041,13 @@ class RecordingService : Service() {
             retryRun.clear()
             retryRun.addAll(run.drop(1))
             runSuccesses = 0
+            // A quiet run never starts under a recording; the screen checks, and so does this.
+            quietRun = quiet && !isRecording
         }
         // Whatever an earlier failure said, this run is about to answer it afresh.
         liveLastError = null
         settleLiveState()
-        if (!isRecording) broadcastState(STATE_LOADING)
+        if (!isRecording && !quietRun) broadcastState(STATE_LOADING)
         sendAudioToGroq(File(first.path), first.durationSeconds)
     }
 
@@ -1004,7 +1067,7 @@ class RecordingService : Service() {
         acquireUploadWakeLock()
 
         if (!isNetworkAvailable()) {
-            failUpload(file, durationSeconds, "Error: No active internet connection found.")
+            failUpload(file, durationSeconds, "Error: No active internet connection found.", autoSend = true)
             return
         }
 
@@ -1017,7 +1080,8 @@ class RecordingService : Service() {
                     Locale.getDefault(),
                     "Recording too large to upload (%.1f MB — limit ~25 MB). The audio was kept; try splitting long recordings.",
                     megabytes
-                )
+                ),
+                autoSend = null
             )
             return
         }
@@ -1059,7 +1123,7 @@ class RecordingService : Service() {
                     }, RETRY_DELAY_MILLIS)
                     return
                 }
-                failUpload(file, durationSeconds, "Error: ${e.message}")
+                failUpload(file, durationSeconds, "Error: ${e.message}", autoSend = true)
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -1072,7 +1136,8 @@ class RecordingService : Service() {
                     failUpload(
                         file,
                         durationSeconds,
-                        "Error: the connection dropped while reading Groq's answer."
+                        "Error: the connection dropped while reading Groq's answer.",
+                        autoSend = true
                     )
                     return
                 }
@@ -1128,7 +1193,14 @@ class RecordingService : Service() {
                     } else {
                         wait
                     }
-                    failUpload(file, durationSeconds, describeApiError(response.code, responseBody), countdown)
+                    // A wait means Groq said a later try could work: a 429 or a 5xx.
+                    failUpload(
+                        file,
+                        durationSeconds,
+                        describeApiError(response.code, responseBody),
+                        countdown,
+                        autoSend = wait > 0
+                    )
                     return
                 }
 
@@ -1174,7 +1246,10 @@ class RecordingService : Service() {
                     // Keep this recording explicitly: it is the one the note points at.
                     cleanupAudioCache(keepPath = file.absolutePath)
                     if (entry != null) {
-                        prefs().edit().putString(PREF_PENDING_RESULT_ID, entry.id).apply()
+                        // A quiet run's notes are not handed to the screen: they wait in
+                        // History. Read again for the last note, which may have been
+                        // joined by a recording since.
+                        if (!quietRun) prefs().edit().putString(PREF_PENDING_RESULT_ID, entry.id).apply()
                         storeRawResponse(entry.id, responseBody)
                         android.util.Log.i(
                             TAG,
@@ -1224,6 +1299,16 @@ class RecordingService : Service() {
                         // the notification says so now.
                         landedUnseen += landed
                         if (entry != null) showResultReadyNotification(text)
+                    } else if (quietRun) {
+                        quietRun = false
+                        val batch = landed + landedUnseen
+                        landedUnseen = 0
+                        sendQuietDone(failed = false, count = batch)
+                        // Away from the screen, the note is the only sign it was sent.
+                        // Tapping it opens Stow as it was, with the note in History.
+                        if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                            showResultReadyNotification(text)
+                        }
                     } else {
                         val batch = landed + landedUnseen
                         landedUnseen = 0
@@ -1254,6 +1339,17 @@ class RecordingService : Service() {
                     stopIfIdle()
                 }
             }
+        })
+    }
+
+    /** The end of a quiet run, for the screen to toast about and redraw Retry and usage. */
+    private fun sendQuietDone(failed: Boolean, text: String? = null, count: Int = 0) {
+        sendBroadcast(Intent(BROADCAST_STATE).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATE, STATE_QUIET_DONE)
+            putExtra(EXTRA_FAILED, failed)
+            if (text != null) putExtra(EXTRA_TEXT, text)
+            putExtra(EXTRA_BATCH_COUNT, count)
         })
     }
 

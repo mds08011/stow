@@ -78,6 +78,8 @@ class MainActivity : AppCompatActivity() {
     private var waitingUploads = 0
     /** onStart runs again on every return to the app, and must not stack this dialog. */
     private var unfinishedDialogShowing = false
+    /** Watches for signal while the screen is visible. See [watchNetwork]. */
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var lastRawTranscription: String = ""
     private var lastDurationSeconds: Int? = null
     private var lastHistoryEntryId: String? = null
@@ -194,6 +196,36 @@ class MainActivity : AppCompatActivity() {
                                 "Transcription copied — edit if needed",
                                 Toast.LENGTH_SHORT
                             ).show()
+                        }
+                    }
+                    RecordingService.STATE_QUIET_DONE -> {
+                        // Notes sent without a tap went to History. The screen is left
+                        // as it was, so a toast is all that says so.
+                        refreshRetryButton()
+                        refreshUsage()
+                        val failed = intent.getBooleanExtra(RecordingService.EXTRA_FAILED, false)
+                        val count = intent.getIntExtra(RecordingService.EXTRA_BATCH_COUNT, 0)
+                        if (failed) autoSendFailures++ else if (count > 0) autoSendFailures = 0
+                        if (tvStatus.text?.toString() == STATUS_SENDING_WAITING) {
+                            // With no result on screen, the line keeps the reason, as a
+                            // failure from a tap would. Otherwise the toast is all.
+                            setStatus(if (failed) text.orEmpty() else "")
+                        }
+                        val message = if (failed) {
+                            "Waiting notes not sent yet. ${text.orEmpty()}"
+                        } else {
+                            when (val n = intent.getIntExtra(RecordingService.EXTRA_BATCH_COUNT, 0)) {
+                                0 -> null
+                                1 -> "Signal is back: 1 waiting note was transcribed. It's in History."
+                                else -> "Signal is back: $n waiting notes were transcribed. They're in History."
+                            }
+                        }
+                        message?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+                        // A note sent while away left a notification that nothing else
+                        // clears, since a quiet run hands no result to the screen.
+                        if (count > 0) {
+                            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                                .cancel(RecordingService.RESULT_NOTIFICATION_ID)
                         }
                     }
                     RecordingService.STATE_ERROR -> {
@@ -395,6 +427,85 @@ class MainActivity : AppCompatActivity() {
         surfaceHeldError()
         refreshRetryButton()
         offerUnfinishedRecording()
+        // Last: registering reports the current network at once, which is how Stow coming
+        // to the front sends what is waiting.
+        watchNetwork()
+    }
+
+    /**
+     * Sends the queue without a tap when signal comes back, while Stow is on screen. The
+     * callback reports the network as it stands the moment it is registered, so coming to
+     * the front with signal counts as signal coming back. It fires only on the change from
+     * no usable network to one Android has checked reaches the internet, so a note that
+     * keeps failing on a weak signal is not resent every time the bars move.
+     *
+     * Only while the screen is visible: Android 12 and later will not let an app start
+     * the upload service from the background. With Stow closed, the queue waits for the
+     * next time it is opened, or for the next recording.
+     */
+    private fun watchNetwork() {
+        if (networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            private var usable = false
+
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                caps: android.net.NetworkCapabilities
+            ) {
+                val now = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val cameBack = now && !usable
+                usable = now
+                if (cameBack) runOnUiThread { maybeAutoSend() }
+            }
+
+            override fun onLost(network: android.net.Network) {
+                usable = false
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (e: Exception) {
+            // Too many callbacks registered, or a restricted profile. Retry is still a tap.
+            android.util.Log.w("Stow", "network watch failed", e)
+        }
+    }
+
+    private fun unwatchNetwork() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        try {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .unregisterNetworkCallback(callback)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    /** Signal is usable: send what is waiting, quietly, if [UploadQueue.shouldAutoSend] agrees. */
+    private fun maybeAutoSend() {
+        if (isFinishing || isDestroyed || networkCallback == null) return
+        val waiting = UploadQueue.load(sharedPreferences).count { java.io.File(it.path).exists() }
+        val busy = isRecording || isPolishing || unfinishedDialogShowing ||
+            RecordingService.liveState != RecordingService.LIVE_IDLE ||
+            RecordingService.uploadInFlight
+        val now = System.currentTimeMillis()
+        val go = UploadQueue.shouldAutoSend(
+            waiting = waiting,
+            retryable = sharedPreferences.getBoolean(RecordingService.PREF_FAILED_AUTO_SEND, false),
+            busy = busy,
+            retryAt = sharedPreferences.getLong(RecordingService.PREF_FAILED_RETRY_AT, 0L),
+            lastAutoAt = lastAutoSendAt,
+            online = true,
+            hasKey = !getApiKey().isNullOrBlank(),
+            now = now,
+            failuresInARow = autoSendFailures
+        )
+        if (!go) return
+        lastAutoSendAt = now
+        dispatchRetryUpload(quiet = true)
     }
 
     /**
@@ -466,6 +577,8 @@ class MainActivity : AppCompatActivity() {
             }
             RecordingService.LIVE_UPLOADING -> {
                 if (isRecording) leaveRecordingUi()
+                // Waiting notes going out without a tap: the screen stays as it was.
+                if (RecordingService.quietRun) return
                 // An upload this screen never saw start, with an older result still up.
                 if (showingResult) {
                     prepareForNewRecording()
@@ -478,7 +591,9 @@ class MainActivity : AppCompatActivity() {
                 if (isRecording) leaveRecordingUi()
                 // A status line describing work that has since ended.
                 val status = tvStatus.text?.toString().orEmpty()
-                if (status == STATUS_RECORDING || status == STATUS_PAUSED || status == STATUS_UPLOADING) {
+                if (status == STATUS_RECORDING || status == STATUS_PAUSED || status == STATUS_UPLOADING ||
+                    status == STATUS_SENDING_WAITING
+                ) {
                     setStatus("")
                 }
                 // An upload that failed while nobody was looking is reported by
@@ -603,6 +718,12 @@ class MainActivity : AppCompatActivity() {
                     "and this cannot be undone."
             )
             .setPositiveButton("Discard") { _, _ ->
+                // Signal may have come back and started a send while this was open.
+                // Deleting under it would let a discarded note still reach History.
+                if (RecordingService.uploadInFlight) {
+                    Toast.makeText(this, "Sending now. Nothing was discarded.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
                 val paths = waiting.map { it.path }.toSet()
                 UploadQueue.update(sharedPreferences) { queue -> queue.filter { it.path !in paths } }
                 paths.forEach { java.io.File(it).delete() }
@@ -614,25 +735,43 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun dispatchRetryUpload() {
+    /** [quiet]: sent without a tap. See [RecordingService.quietRun]. */
+    private fun dispatchRetryUpload(quiet: Boolean = false) {
         val intent = Intent(this, RecordingService::class.java).apply {
             action = RecordingService.ACTION_RETRY_UPLOAD
             putExtra(RecordingService.EXTRA_API_KEY, getApiKey())
             putExtra(RecordingService.EXTRA_JARGON, getJargon())
             putExtra(RecordingService.EXTRA_DEFER_CLIPBOARD, true)
+            putExtra(RecordingService.EXTRA_QUIET, quiet)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        // A tap proves Stow is in front. A network callback does not: signal can return
+        // in the moment between the screen going off and onStop, when Android 12 and
+        // later refuse to start a foreground service. Then nothing changes and Retry stays.
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("Stow", "could not start the upload", e)
+            if (!quiet) Toast.makeText(this, "Could not start the upload. Try again.", Toast.LENGTH_LONG).show()
+            return
         }
+        // A tap starts a fresh count of automatic tries.
+        if (!quiet) autoSendFailures = 0
         btnRetryUpload.visibility = View.GONE
         stopRetryCountdown()
-        setStatus(STATUS_UPLOADING)
+        when {
+            !quiet -> setStatus(STATUS_UPLOADING)
+            // A result on screen keeps its status line, which may be its quality warning.
+            !showingResult -> setStatus(STATUS_SENDING_WAITING)
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        unwatchNetwork()
         unregisterReceiver(receiver)
         stopRetryCountdown()
         sharedPreferences.edit().putBoolean(RecordingService.PREF_UI_VISIBLE, false).apply()
@@ -2395,6 +2534,12 @@ class MainActivity : AppCompatActivity() {
         private const val STATUS_RECORDING = "Recording..."
         private const val STATUS_PAUSED = "Recording paused"
         private const val STATUS_UPLOADING = "Uploading and Transcribing..."
+        private const val STATUS_SENDING_WAITING = "Signal is back. Sending the notes that were waiting…"
+
+        /** When the screen last sent the queue on its own. Kept across rotations. */
+        private var lastAutoSendAt = 0L
+        /** Automatic sends failed in a row. See [UploadQueue.AUTO_SEND_MAX_FAILURES]. */
+        private var autoSendFailures = 0
 
         private const val STATE_SHOWING_RESULT = "showingResult"
         private const val STATE_SHOWS_POLISHED = "resultShowsPolished"

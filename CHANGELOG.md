@@ -4,6 +4,23 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.8.9] — 2026-12-04
+
+Notes recorded with no signal used to wait for a tap on **Retry**. Now they go out when signal comes back, as long as Stow is on screen. The build passes and the unit tests pass. The device checks are listed in [docs/roadmap.md](docs/roadmap.md).
+
+### Added
+- **Waiting notes are sent when signal comes back.** While Stow is on screen it watches for a network that Android has confirmed reaches the internet. When one appears, Stow sends the Retry queue by itself, once. Opening Stow with signal counts too. It never starts while you are recording, uploading or polishing, or before Groq's wait has run out. It waits at least a minute between tries, so a connection that keeps dropping doesn't resend every few seconds. After three failed tries in a row it stops until you tap Retry, since each try on a weak signal can upload a long note twice.
+- **It doesn't take over the screen.** The notes go to History, and a toast says how many. The result on screen and the clipboard stay as they were. If a recording stops while those notes are sending, that run becomes an ordinary one, and the new note opens as usual.
+- **Only failures that can clear up on their own are retried this way:** no signal, a dropped connection, a rate limit or a server error. A rejected key still waits for you. A recording too large to send is never sent this way, and it no longer holds up the others.
+
+### Not in this release
+- **With Stow closed, nothing is sent.** Android 12 and later won't let an app start its upload service from the background. The queue goes out the next time Stow is opened or a recording finishes.
+- **A queue left by 2.8.8 or earlier** has no record of why it failed, so it waits for a tap once. Its next failure is recorded.
+
+### Fixed
+- **A polish reply with no text no longer reads as the word "null".** Android's JSON reader turns a JSON null into the four letters "null", so a reasoning model that spent its whole budget thinking was reported as "cut off" instead of as thinking, and on a short note or a custom preset the polished text could come back as "null". Both the reply and Groq's error message are now read as empty when null. Found while porting polish to Stow for iOS.
+- **Android 7 gets a launcher icon.** The only icon was the adaptive one, which needs Android 8, so Android 7.0 and 7.1 found none. A plain stack of the same two vectors now covers them. Android 8 and later are unchanged. Done without PNGs and without raising `minSdk`, which 2.8.2 kept at 24 on purpose.
+
 ## [2.8.8] — 2026-12-04
 
 Groq's Free limits start on 12/14, at 30 minutes of audio an hour and 2 hours a day per Whisper model. On 12/3 Stow sent 82 minutes to turbo and almost nothing to large. This release spends large's allowance when turbo's runs out. The build passes and the unit tests pass, and the device checks are listed in [docs/roadmap.md](docs/roadmap.md).

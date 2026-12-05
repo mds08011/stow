@@ -74,6 +74,51 @@ object UploadQueue {
         return listOf(Item(legacyPath, legacyDuration, 0L)) + items
     }
 
+    /**
+     * Least time between two sends the screen starts on its own. A connection that drops
+     * and returns every few seconds, on the edge of coverage, would otherwise start a send
+     * each time it came back.
+     */
+    const val AUTO_SEND_GAP_MILLIS = 60_000L
+
+    /**
+     * Automatic sends that may fail in a row before Stow stops trying until a tap. On the
+     * edge of coverage each try can upload a long note twice, and Retry is still there.
+     */
+    const val AUTO_SEND_MAX_FAILURES = 3
+
+    /**
+     * Whether the screen should send the queue without a tap: signal is back, or Stow
+     * came to the front. One try for each, and only when nothing else is going on.
+     *
+     * - Something is waiting, and the last failure is one that sending again could fix
+     *   (no signal, a dropped connection, a rate limit, a server error), never a rejected
+     *   key or a file too large.
+     * - Not while recording, uploading or polishing.
+     * - Not before Groq's wait has passed, and not within [AUTO_SEND_GAP_MILLIS] of the
+     *   last automatic send.
+     * - Not after [AUTO_SEND_MAX_FAILURES] automatic sends in a row have failed.
+     * - Online, with a key.
+     */
+    fun shouldAutoSend(
+        waiting: Int,
+        retryable: Boolean,
+        busy: Boolean,
+        retryAt: Long,
+        lastAutoAt: Long,
+        online: Boolean,
+        hasKey: Boolean,
+        now: Long,
+        failuresInARow: Int = 0
+    ): Boolean = waiting > 0 &&
+        failuresInARow < AUTO_SEND_MAX_FAILURES &&
+        retryable &&
+        !busy &&
+        retryAt <= now &&
+        now - lastAutoAt >= AUTO_SEND_GAP_MILLIS &&
+        online &&
+        hasKey
+
     fun load(prefs: SharedPreferences): List<Item> = withLegacy(
         parse(prefs.getString(PREF_QUEUE, null)),
         prefs.getString(RecordingService.PREF_FAILED_AUDIO_PATH, null),

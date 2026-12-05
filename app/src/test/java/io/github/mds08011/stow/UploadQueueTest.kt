@@ -1,6 +1,7 @@
 package io.github.mds08011.stow
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,5 +58,64 @@ class UploadQueueTest {
         assertEquals(listOf(first), UploadQueue.withLegacy(listOf(first), first.path, 60))
         assertEquals(listOf(second), UploadQueue.withLegacy(listOf(second), null, 0))
         assertEquals(listOf(second), UploadQueue.withLegacy(listOf(second), "", 0))
+    }
+
+    // ---- sending without a tap, 2.8.9 ----
+
+    private val now = 10_000_000L
+
+    private fun auto(
+        waiting: Int = 1,
+        retryable: Boolean = true,
+        busy: Boolean = false,
+        retryAt: Long = 0L,
+        lastAutoAt: Long = 0L,
+        online: Boolean = true,
+        hasKey: Boolean = true,
+        failures: Int = 0
+    ) = UploadQueue.shouldAutoSend(waiting, retryable, busy, retryAt, lastAutoAt, online, hasKey, now, failures)
+
+    @Test
+    fun `signal back with a note waiting sends it`() {
+        assertTrue(auto())
+    }
+
+    @Test
+    fun `nothing waiting sends nothing`() {
+        assertFalse(auto(waiting = 0))
+    }
+
+    @Test
+    fun `a rejected key or a file too large is left for a tap`() {
+        assertFalse(auto(retryable = false))
+    }
+
+    @Test
+    fun `never while recording, uploading or polishing`() {
+        assertFalse(auto(busy = true))
+    }
+
+    @Test
+    fun `not before Groq's wait has passed`() {
+        assertFalse(auto(retryAt = now + 1))
+        assertTrue(auto(retryAt = now))
+    }
+
+    @Test
+    fun `a flapping connection gets one send a minute`() {
+        assertFalse(auto(lastAutoAt = now - UploadQueue.AUTO_SEND_GAP_MILLIS + 1))
+        assertTrue(auto(lastAutoAt = now - UploadQueue.AUTO_SEND_GAP_MILLIS))
+    }
+
+    @Test
+    fun `three failed automatic sends in a row leave it to a tap`() {
+        assertTrue(auto(failures = UploadQueue.AUTO_SEND_MAX_FAILURES - 1))
+        assertFalse(auto(failures = UploadQueue.AUTO_SEND_MAX_FAILURES))
+    }
+
+    @Test
+    fun `offline or without a key it waits`() {
+        assertFalse(auto(online = false))
+        assertFalse(auto(hasKey = false))
     }
 }

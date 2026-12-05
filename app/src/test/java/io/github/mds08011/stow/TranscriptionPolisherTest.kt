@@ -201,4 +201,16 @@ class TranscriptionPolisherTest {
     fun `a failure with no headers is unchanged`() {
         assertFalse(describe(429, null).contains("tokens left"))
     }
+
+    @Test
+    fun `a JSON null reads as empty, never as the text null`() {
+        val message = org.json.JSONObject("""{"role":"assistant","content":null}""")
+        assertEquals("", TranscriptionPolisher.stringOrEmpty(message, "content"))
+        assertEquals("", TranscriptionPolisher.stringOrEmpty(message, "missing"))
+        assertEquals("", TranscriptionPolisher.stringOrEmpty(null, "content"))
+        assertEquals(
+            "Clean text.",
+            TranscriptionPolisher.stringOrEmpty(org.json.JSONObject("""{"content":"Clean text."}"""), "content")
+        )
+    }
 }

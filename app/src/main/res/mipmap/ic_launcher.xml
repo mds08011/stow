@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 7 (API 24-25) has no adaptive icons and would otherwise find no launcher icon,
+     because the only one is in mipmap-anydpi-v26. The same two vectors, stacked. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_stow_bg" />
+    <item android:drawable="@drawable/ic_stow_mic" />
+</layer-list>
