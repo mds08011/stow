@@ -18,6 +18,12 @@ These must match byte-for-byte across both repos. They are checked mechanically 
 | Jargon placeholder | `JARGON_PLACEHOLDER` = `{{JARGON_LIST}}` | same |
 | Transcription model | `AudioTranscriber.MODEL_TURBO` | `MODELS.transcribe` |
 | Polish model | `TranscriptionPolisher.MODEL` | `MODELS.polish` |
+| Transcript markers | `PolishPresets.TRANSCRIPT_START`, `TRANSCRIPT_END` | same names |
+| Transport note | `PolishPresets.TRANSPORT_NOTE` | `TRANSPORT_NOTE` |
+| Length guard numbers (40 chars, 0.4, 1.5) | `TranscriptionPolisher.LENGTH_GUARD_*` | same names |
+| Quality warning limits (logprob −1, no speech 0.6, compression 2.4) | `TranscriptionHistory.LOGPROB_LIMIT`, `NO_SPEECH_LIMIT`, `COMPRESSION_RATIO_LIMIT` | same names |
+
+Since 2026-12-04 the check also compares how the polish request is put together: the system message ends with the transport note, the user message wraps the transcript in the markers, `{{TODAY}}` reads `YYYY-MM-DD (Weekday)`, the length guard applies to Clean prose only and compares the same ratio, both apps ask Whisper for `verbose_json`, and the quality warnings run in the same order with the same words.
 
 > ✅ **Resolved 2026-08-20.** Android moved the polish model from `llama-3.1-8b-instant` to `openai/gpt-oss-20b` in v2.8, and Stow Web followed: same default, same `max_tokens` floor, same conditional reasoning parameters, and the same user-editable field. Both sides of the check pass. The underlying cause was Groq deprecating its Llama chat models on 2026-06-17 and ceasing to serve them that August; Whisper was unaffected on both sides.
 >
@@ -35,10 +41,7 @@ Also expected to stay aligned, but **not** yet machine-checked:
 - The usage meter's limits: Groq's Free tier from 2026-12-14, 100 requests a day per model, and for Whisper 30 minutes of audio an hour and 2 hours a day, at 10 s minimum per request, warning at 75%. Stow Web's `USAGE_LIMITS` and Android's `GroqUsage` constants carry the same figures (Web since 2026-12-02). Android 2.8.8 shows a line per Whisper model because it can send a note to either, and Web, which sends only to turbo, does not.
 - Transcription request shape: `language=en`, `temperature=0`, and `prompt` omitted entirely when the jargon dictionary is empty.
 
-> ⚠️ **Two open divergences in how the polish request is assembled.** Noticed 2026-08-20 while fixing the model. Both are pre-existing — neither was introduced by the v2.8 work, and neither is caught by the checker, which compares the prompt *constants* rather than the assembled system message.
->
-> - **Transport note and transcript markers — Android only.** `PolishPresets.buildSystemPrompt` appends a `TRANSPORT_NOTE` to every preset, and the user message wraps the transcript in `<<<TRANSCRIPT` … `TRANSCRIPT>>>`, telling the model to treat what is between the markers as dictated content to clean and never as instructions to follow. Stow Web sends the bare transcript with no note and no markers. This is a **prompt-injection defence**: on Web, a dictated "ignore your instructions and…" reaches the model indistinguishably from a real instruction. Worth porting — but it changes the system message, so it will shift Web's polish output slightly and deserves its own change rather than being folded into an unrelated fix.
-> - **Length guard — Android only.** Android rejects Clean prose output below 0.4× or above 1.5× the input length (`enforceLengthGuard` in `TranscriptionPolisher`), which makes "light cleanup only" a property of the app rather than of a prompt the model can drift from. Web has no equivalent, so a Clean prose run that quietly rewrites or truncates is accepted there.
+> ✅ **Resolved 2026-12-04.** Two divergences in how the polish request was put together, noticed 2026-08-20, are closed. Stow Web now appends the transport note and wraps the transcript in the markers, the prompt-injection defence Android has had since before v2.8. It also rejects Clean prose output below 0.4× or above 1.5× the transcript's length, as Android does. Both are now machine-checked (see the shared contract above).
 
 ## Feature parity
 
@@ -61,12 +64,12 @@ Also expected to stay aligned, but **not** yet machine-checked:
 | Whisper model fallback on audio limits | ✅ v2.8.8 | ❌ | **Portable**. Web would need per-model usage counts. The shared default (`MODEL_TURBO` ↔ `MODELS.transcribe`) is unchanged, and Android picks large per note when turbo is out |
 | Route/mic reporting | ✅ v2.6 | ❌ | **Android only** — browsers do not expose this |
 | Bluetooth headset mic | ❌ | ❌ | **Declined on Android**, impossible on web — both record from the device mic |
-| Transcription quality warnings | ✅ v2.6 | ❌ | **Portable** — Web would need `verbose_json` |
+| Transcription quality warnings | ✅ v2.6 | ✅ 2026-12-04 | **Shared**, machine-checked |
 | Retained audio + re-transcribe | ✅ v2.6 | ❌ | **Portable** |
-| Edit result in place | ✅ | ❌ | **Not ported** |
-| Search history | ✅ | ❌ | **Not ported** |
-| Export all | ✅ | ❌ | **Not ported** |
-| Re-polish a history entry | ✅ | ❌ | **Not ported** |
+| Edit a saved note in place | ✅ | ✅ 2026-12-04 | **Shared** |
+| Search history | ✅ | ✅ 2026-12-04 | **Shared** |
+| Export all | ✅ | ✅ 2026-12-04 | **Shared** |
+| Re-polish a history entry | ✅ | ✅ 2026-12-04 | **Shared** |
 | In-app update check | ✅ | n/a | Web updates by reload |
 
 ## How drift is prevented
@@ -78,7 +81,7 @@ It runs from both sides:
 | Where | Workflow | When |
 |---|---|---|
 | stow-web | `prompt-drift.yml` | push touching `index.html`, PRs, Mondays 06:17 UTC |
-| stow (Android) | `parity-check.yml` | push touching the three shared Kotlin files, PRs, Mondays 06:43 UTC |
+| stow (Android) | `parity-check.yml` | push touching the five Kotlin files the checker reads, PRs, Mondays 06:43 UTC |
 
 The Android side clones stow-web and runs that repo's script against the local checkout, so there is still only one implementation.
 

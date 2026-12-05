@@ -20,6 +20,8 @@ on:
       - 'app/src/main/java/**/PolishPresets.kt'
       - 'app/src/main/java/**/AudioTranscriber.kt'
       - 'app/src/main/java/**/TranscriptionPolisher.kt'
+      - 'app/src/main/java/**/MainActivity.kt'
+      - 'app/src/main/java/**/TranscriptionHistory.kt'
       - '.github/workflows/parity-check.yml'
   pull_request:
   schedule:
