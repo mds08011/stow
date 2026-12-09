@@ -1,0 +1,571 @@
+package io.github.mds08011.stow.wear
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.wear.ongoing.OngoingActivity
+import androidx.wear.ongoing.Status
+import io.github.mds08011.stow.wearcommon.WearPendingQueue
+import io.github.mds08011.stow.wearcommon.WearProtocol
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * Foreground microphone and transfer service for Stow Wear.
+ *
+ * Records 16 kHz mono AAC (.m4a) locally, attaches a Wear Ongoing Activity so the user can
+ * lower their wrist mid-note and tap the mic indicator to return, checkpoints every recording
+ * into [WearAudioQueueStore], and streams it to Phone Stow over Bluetooth.
+ */
+class WearRecordingService : Service() {
+
+    private var mediaRecorder: MediaRecorder? = null
+    private var currentFile: File? = null
+    private var currentNoteId: String? = null
+    private var recordStartElapsed = 0L
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val transferExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "stow-wear-transfer")
+    }
+
+    @Volatile
+    private var isRecording = false
+    @Volatile
+    private var isSending = false
+    @Volatile
+    private var needsReflush = false
+    @Volatile
+    private var pendingForceRetry = false
+    private var lastStartId = 0
+
+    companion object {
+        private const val TAG = "StowWearService"
+        private const val CHANNEL_ID = "StowWearChannel"
+        private const val NOTIFICATION_ID = 101
+        private const val WAKELOCK_TIMEOUT_MS = 10L * 60 * 1000
+        private const val TRANSFER_INTERRUPTED_DETAIL = "Transfer interrupted"
+
+        const val ACTION_START = "io.github.mds08011.stow.wear.ACTION_START"
+        const val ACTION_STOP = "io.github.mds08011.stow.wear.ACTION_STOP"
+        const val ACTION_RETRY_PENDING = "io.github.mds08011.stow.wear.ACTION_RETRY_PENDING"
+        const val EXTRA_FORCE_RETRY = "extra_force_retry"
+        const val BROADCAST_STATE = "io.github.mds08011.stow.wear.STATE_UPDATE"
+
+        const val LIVE_IDLE = "idle"
+        const val LIVE_RECORDING = "recording"
+        const val LIVE_SENDING = "sending"
+
+        @Volatile
+        var liveState: String = LIVE_IDLE
+            private set
+
+        @Volatile
+        var liveStartElapsed: Long = 0L
+            private set
+
+        @Volatile
+        var liveStatusText: String = "Tap to record"
+            private set
+
+        @Volatile
+        var liveLastNoteId: String? = null
+            private set
+
+        /** Note id for which a definitive phone reply has already updated [liveStatusText]. */
+        @Volatile
+        private var livePhoneStatusNoteId: String? = null
+
+        fun isCapturing(): Boolean = liveState == LIVE_RECORDING
+
+        fun onPhoneStatus(context: Context, status: WearProtocol.WatchStatus) {
+            val isInterruptedTransfer = status.state == WearProtocol.STATUS_ERROR &&
+                status.detail.equals(TRANSFER_INTERRUPTED_DETAIL, ignoreCase = true)
+
+            if (isInterruptedTransfer) {
+                // Transfer did not finish on phone: keep the local watch file for retry.
+                PhoneTransferClient.clearAwaitingAck(status.noteId)
+            } else {
+                // Phone confirmed receipt (or rejected an empty clip): safe to clear watch copy.
+                PhoneTransferClient.markAcknowledged(status.noteId)
+                WearAudioQueueStore.acknowledgeById(context, status.noteId)
+            }
+
+            val text = when (status.state) {
+                WearProtocol.STATUS_RECEIVED -> "On phone · transcribing…"
+                WearProtocol.STATUS_TRANSCRIBING -> "Transcribing on phone…"
+                WearProtocol.STATUS_DONE -> {
+                    val snippet = status.detail.takeIf { it.isNotBlank() }
+                    if (snippet != null) "Done: $snippet" else "Done · ready on phone"
+                }
+                WearProtocol.STATUS_QUEUED ->
+                    status.detail.ifBlank { "Queued on phone (offline)" }
+                WearProtocol.STATUS_ERROR ->
+                    status.detail.ifBlank { "Phone error — open Stow" }
+                else -> return
+            }
+
+            // Do not let an older note's delayed reply overwrite the active recording or a newer note.
+            val currentNote = liveLastNoteId
+            if (liveState != LIVE_RECORDING && (currentNote == null || currentNote == status.noteId)) {
+                livePhoneStatusNoteId = status.noteId
+                liveStatusText = text
+            }
+            if (status.state == WearProtocol.STATUS_DONE) {
+                vibrateDone(context)
+            }
+            broadcastUpdate(context)
+            WearSurfaceUpdater.refreshAll(context)
+        }
+
+        fun notifyAutoFlushResult(context: Context, result: PhoneTransferClient.FlushResult) {
+            if (liveState == LIVE_RECORDING) return
+            when (result) {
+                is PhoneTransferClient.FlushResult.Sent -> {
+                    if (result.count > 0 && result.lastNoteId != livePhoneStatusNoteId) {
+                        liveLastNoteId = result.lastNoteId
+                        liveStatusText = if (result.count == 1) {
+                            "Sent · transcribing on phone…"
+                        } else {
+                            "Sent ${result.count} notes to phone"
+                        }
+                    }
+                }
+                is PhoneTransferClient.FlushResult.Waiting -> {
+                    if (result.remaining > 0) {
+                        liveStatusText = "${result.reason} (${result.remaining} queued)"
+                    }
+                }
+            }
+            broadcastUpdate(context)
+            WearSurfaceUpdater.refreshAll(context)
+        }
+
+        internal fun broadcastUpdate(context: Context) {
+            val intent = Intent(BROADCAST_STATE).setPackage(context.packageName)
+            context.sendBroadcast(intent)
+        }
+
+        private fun vibrateDone(context: Context) {
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                vibrator?.vibrate(
+                    VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        when (intent?.action) {
+            ACTION_START -> startRecording()
+            ACTION_STOP -> stopRecording()
+            ACTION_RETRY_PENDING -> retryPending(
+                forceRetry = intent.getBooleanExtra(EXTRA_FORCE_RETRY, true)
+            )
+            else -> {
+                if (!isRecording && !isSending) stopSelf(lastStartId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        if (isRecording) {
+            try {
+                mediaRecorder?.release()
+            } catch (_: Exception) {
+            }
+            mediaRecorder = null
+            isRecording = false
+        }
+        isSending = false
+        needsReflush = false
+        settleState()
+        broadcastUpdate(this)
+        WearSurfaceUpdater.refreshAll(this)
+        releaseWakeLock()
+        transferExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun startRecording() {
+        if (isRecording) return
+        createNotificationChannel()
+        acquireWakeLock()
+
+        val startElapsed = SystemClock.elapsedRealtime()
+        val notification = buildRecordingNotification(startElapsed)
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not enter microphone foreground state", e)
+            liveStatusText = "Could not start mic"
+            restoreSendingNotificationIfNeeded()
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+            return
+        }
+
+        val noteId = "w_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val file = File(WearAudioQueueStore.audioDir(this), "audio_$noteId.m4a")
+
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(this)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+
+        try {
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioChannels(1)
+                setAudioSamplingRate(WearProtocol.CAPTURE_SAMPLE_RATE)
+                setAudioEncodingBitRate(WearProtocol.CAPTURE_BIT_RATE)
+                setOutputFile(file.absolutePath)
+                prepare()
+                start()
+            }
+            mediaRecorder = recorder
+            currentFile = file
+            currentNoteId = noteId
+            recordStartElapsed = startElapsed
+            isRecording = true
+            liveStartElapsed = startElapsed
+            liveState = LIVE_RECORDING
+            liveStatusText = "Recording…"
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start watch recording", e)
+            try {
+                recorder.release()
+            } catch (_: Exception) {
+            }
+            file.delete()
+            mediaRecorder = null
+            currentFile = null
+            currentNoteId = null
+            isRecording = false
+            liveStatusText = "Mic error — try again"
+            restoreSendingNotificationIfNeeded()
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+        }
+    }
+
+    private fun stopRecording() {
+        if (!isRecording) {
+            stopIfIdle()
+            return
+        }
+
+        val durationSeconds = ((SystemClock.elapsedRealtime() - recordStartElapsed) / 1000L)
+            .toInt()
+            .coerceAtLeast(1)
+        val file = currentFile
+        val noteId = currentNoteId
+
+        try {
+            mediaRecorder?.apply {
+                stop()
+                release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaRecorder stop failed", e)
+            try {
+                mediaRecorder?.release()
+            } catch (_: Exception) {
+            }
+            // A file whose stop() failed is corrupt/unplayable; remove it unconditionally.
+            file?.delete()
+            mediaRecorder = null
+            currentFile = null
+            currentNoteId = null
+            isRecording = false
+            liveStatusText = "Recording too short"
+            restoreSendingNotificationIfNeeded()
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+            return
+        }
+
+        mediaRecorder = null
+        currentFile = null
+        currentNoteId = null
+        isRecording = false
+
+        if (file == null || !file.exists() || file.length() == 0L || noteId == null) {
+            file?.delete()
+            liveStatusText = "Empty recording"
+            restoreSendingNotificationIfNeeded()
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+            return
+        }
+
+        WearAudioQueueStore.enqueue(
+            this,
+            WearPendingQueue.Item(
+                noteId = noteId,
+                path = file.absolutePath,
+                durationSeconds = durationSeconds,
+                recordedAtMillis = System.currentTimeMillis()
+            )
+        )
+        liveLastNoteId = noteId
+        flushPendingAsync(forceRetry = false)
+    }
+
+    private fun retryPending(forceRetry: Boolean) {
+        if (isRecording) return
+        createNotificationChannel()
+        acquireWakeLock()
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                buildSendingNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enter dataSync foreground state", e)
+            releaseWakeLock()
+            stopIfIdle()
+            return
+        }
+        if (WearAudioQueueStore.waitingCount(this) == 0) {
+            liveStatusText = "Tap to record"
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+            return
+        }
+        flushPendingAsync(forceRetry = forceRetry)
+    }
+
+    private fun flushPendingAsync(forceRetry: Boolean) {
+        if (isSending) {
+            // A second recording finished while the first is still streaming: flag another
+            // drain pass so it goes out immediately after the current pass completes.
+            needsReflush = true
+            if (forceRetry) pendingForceRetry = true
+            settleState()
+            liveStatusText = "Sending to phone…"
+            updateNotification(buildSendingNotification())
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            return
+        }
+
+        isSending = true
+        needsReflush = false
+        pendingForceRetry = false
+        liveState = LIVE_SENDING
+        liveStatusText = "Sending to phone…"
+        updateNotification(buildSendingNotification())
+        broadcastUpdate(this)
+        WearSurfaceUpdater.refreshAll(this)
+
+        transferExecutor.execute {
+            var lastResult: PhoneTransferClient.FlushResult = PhoneTransferClient.FlushResult.Sent(0, null)
+            var runForce = forceRetry
+            try {
+                while (true) {
+                    lastResult = PhoneTransferClient.flushQueue(
+                        context = this,
+                        forceRetryAwaitingAck = runForce
+                    )
+                    if (!needsReflush) break
+                    needsReflush = false
+                    runForce = pendingForceRetry
+                    pendingForceRetry = false
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Unexpected error while flushing watch queue", e)
+                val remaining = WearAudioQueueStore.waitingCount(this)
+                lastResult = PhoneTransferClient.FlushResult.Waiting("Waiting for phone", remaining, 0)
+            } finally {
+                mainHandler.post {
+                    isSending = false
+                    if (needsReflush && !isRecording) {
+                        val nextForce = pendingForceRetry
+                        needsReflush = false
+                        pendingForceRetry = false
+                        flushPendingAsync(forceRetry = nextForce)
+                        return@post
+                    }
+                    if (!isRecording) {
+                        when (val result = lastResult) {
+                            is PhoneTransferClient.FlushResult.Sent -> {
+                                if (result.count > 0 && result.lastNoteId != livePhoneStatusNoteId) {
+                                    liveLastNoteId = result.lastNoteId
+                                    liveStatusText = if (result.count == 1) {
+                                        "Sent · transcribing on phone…"
+                                    } else {
+                                        "Sent ${result.count} notes to phone"
+                                    }
+                                }
+                            }
+                            is PhoneTransferClient.FlushResult.Waiting -> {
+                                liveStatusText = "${result.reason} (${result.remaining} queued)"
+                            }
+                        }
+                    }
+                    settleState()
+                    broadcastUpdate(this)
+                    WearSurfaceUpdater.refreshAll(this)
+                    stopIfIdle()
+                }
+            }
+        }
+    }
+
+    private fun restoreSendingNotificationIfNeeded() {
+        if (!isRecording && isSending) {
+            updateNotification(buildSendingNotification())
+        }
+    }
+
+    private fun settleState() {
+        liveState = when {
+            isRecording -> LIVE_RECORDING
+            isSending -> LIVE_SENDING
+            else -> LIVE_IDLE
+        }
+    }
+
+    private fun stopIfIdle() {
+        if (isRecording || isSending) return
+        releaseWakeLock()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelf(lastStartId)
+    }
+
+    private fun buildRecordingNotification(startElapsed: Long): Notification {
+        val touchIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, WearMainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Stow")
+            .setContentText("Recording")
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(touchIntent)
+
+        try {
+            val ongoingStatus = Status.Builder()
+                .addTemplate("Recording #time#")
+                .addPart("time", Status.StopwatchPart(startElapsed))
+                .build()
+            val ongoingActivity = OngoingActivity.Builder(applicationContext, NOTIFICATION_ID, builder)
+                .setStaticIcon(R.drawable.ic_stat_mic)
+                .setTouchIntent(touchIntent)
+                .setStatus(ongoingStatus)
+                .build()
+            ongoingActivity.apply(applicationContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "OngoingActivity setup skipped", e)
+        }
+
+        return builder.build()
+    }
+
+    private fun buildSendingNotification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Stow")
+            .setContentText("Sending to phone…")
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setOngoing(true)
+            .build()
+
+    private fun updateNotification(notification: Notification) {
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                "Stow Wear Recording",
+                NotificationManager.IMPORTANCE_LOW
+            )
+        )
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StowWear:Record")
+                .apply { setReferenceCounted(false) }
+                .also { wakeLock = it }
+            wl.acquire(WAKELOCK_TIMEOUT_MS)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+    }
+}

@@ -14,3 +14,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "Stow"
 include(":app")
+include(":wear-common")
+include(":wear")

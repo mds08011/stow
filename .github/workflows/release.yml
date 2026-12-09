@@ -65,23 +65,29 @@ jobs:
           STOW_KEY_PASSWORD: ${{ secrets.STOW_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --console=plain
 
-      - name: Verify the APK is signed
+      - name: Verify the APKs are signed
         run: |
-          APK=app/build/outputs/apk/release/app-release.apk
+          APP_APK=app/build/outputs/apk/release/app-release.apk
+          WEAR_APK=wear/build/outputs/apk/release/wear-release.apk
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APP_APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$WEAR_APK"
 
-      - name: Rename APK with Version Tag
+      - name: Rename APKs with Version Tag
         run: |
           mv app/build/outputs/apk/release/app-release.apk \
              "app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk"
+          mv wear/build/outputs/apk/release/wear-release.apk \
+             "wear/build/outputs/apk/release/stow-wear-${{ steps.ver.outputs.tag }}.apk"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           tag_name: ${{ steps.ver.outputs.tag }}
-          files: app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk
+          files: |
+            app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk
+            wear/build/outputs/apk/release/stow-wear-${{ steps.ver.outputs.tag }}.apk
 
       - name: Remove keystore from runner
         if: always()

@@ -32,6 +32,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Side-by-side debug installs match :wear's debug suffix so testing never
+            // overwrites a signed release install or its local History.
+            applicationIdSuffix = ".debug"
+        }
         release {
             isMinifyEnabled = false
             if (System.getenv("STOW_KEYSTORE_FILE") != null) {
@@ -58,10 +63,15 @@ android {
 }
 
 dependencies {
+    implementation(project(":wear-common"))
+
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.10.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+
+    // Watch <-> Phone Data Layer
+    implementation("com.google.android.gms:play-services-wearable:18.1.0")
     
     // OkHttp for networking
     implementation("com.squareup.okhttp3:okhttp:4.11.0")

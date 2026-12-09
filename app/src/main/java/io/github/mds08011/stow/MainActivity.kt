@@ -182,7 +182,8 @@ class MainActivity : AppCompatActivity() {
                             refreshUsage()
                         }
 
-                        if (isAutoPolishEnabled() && transcription.isNotBlank()) {
+                        val skipAutoPolish = intent.getBooleanExtra(RecordingService.EXTRA_SKIP_AUTO_POLISH, false)
+                        if (!skipAutoPolish && isAutoPolishEnabled() && transcription.isNotBlank()) {
                             startPolish(transcription, autoTriggered = true)
                         } else {
                             showEditableResult(
@@ -785,6 +786,7 @@ class MainActivity : AppCompatActivity() {
     private fun consumePendingResult() {
         val pendingId = sharedPreferences.getString(RecordingService.PREF_PENDING_RESULT_ID, null)
             ?: return
+        val rawOnly = sharedPreferences.getBoolean(RecordingService.PREF_PENDING_RESULT_RAW_ONLY, false)
         // Not while more uploads are landing. Every note in a run of retries sets this id
         // in turn, and showing one mid-run would start a polish, or accept edits, that the
         // run's last note then lands on top of. The id is left for the end of the run.
@@ -800,8 +802,8 @@ class MainActivity : AppCompatActivity() {
         lastRawTranscription = entry.rawText
         lastDurationSeconds = entry.durationSeconds
 
-        // Honour auto-polish for a result the user never got to see.
-        if (isAutoPolishEnabled() && entry.polishedText.isNullOrBlank() && entry.rawText.isNotBlank()) {
+        // Honour auto-polish for a result the user never got to see (watch notes stay raw).
+        if (!rawOnly && isAutoPolishEnabled() && entry.polishedText.isNullOrBlank() && entry.rawText.isNotBlank()) {
             startPolish(entry.rawText, autoTriggered = true)
             return
         }
@@ -817,7 +819,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearPendingResult() {
-        sharedPreferences.edit().remove(RecordingService.PREF_PENDING_RESULT_ID).apply()
+        sharedPreferences.edit()
+            .remove(RecordingService.PREF_PENDING_RESULT_ID)
+            .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
+            .apply()
         (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
             .cancel(RecordingService.RESULT_NOTIFICATION_ID)
     }
@@ -2355,15 +2360,7 @@ class MainActivity : AppCompatActivity() {
                         val jsonObject = org.json.JSONObject(responseBody)
                         val tagName = jsonObject.getString("tag_name")
                         val assets = jsonObject.getJSONArray("assets")
-                        var downloadUrl = ""
-                        for (i in 0 until assets.length()) {
-                            val asset = assets.getJSONObject(i)
-                            val name = asset.getString("name")
-                            if (name.endsWith(".apk")) {
-                                downloadUrl = asset.getString("browser_download_url")
-                                break
-                            }
-                        }
+                        val downloadUrl = selectPhoneApkUrl(assets)
 
                         val version = tagName.removePrefix("v")
                         val currentVersion = BuildConfig.VERSION_NAME
@@ -2525,6 +2522,26 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PREF_AUTO_POLISH = "auto_polish"
+
+        /**
+         * Picks the phone APK from a GitHub Release assets array so the phone updater
+         * never downloads the Wear OS companion APK (`stow-wear-*.apk`).
+         */
+        internal fun selectPhoneApkUrl(assets: org.json.JSONArray): String {
+            var fallback = ""
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = if (asset.isNull("name")) "" else asset.optString("name", "")
+                if (!name.endsWith(".apk")) continue
+                val url = if (asset.isNull("browser_download_url")) "" else asset.optString("browser_download_url", "")
+                if (url.isBlank()) continue
+                if (name.startsWith("stow-app-")) return url
+                if (!name.startsWith("stow-wear-") && fallback.isEmpty()) {
+                    fallback = url
+                }
+            }
+            return fallback
+        }
         private const val PREF_LAST_UPDATE_CHECK = "last_update_check"
         private const val PREF_POLISH_MODEL = "polish_model"
         private const val PREF_ASKED_BATTERY_OPT = "asked_battery_opt"

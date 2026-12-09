@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Stow</string>
+    <string name="tile_label">Stow Dictate</string>
+    <string name="complication_label">Stow</string>
+</resources>

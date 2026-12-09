@@ -1,0 +1,206 @@
+package io.github.mds08011.stow.wear
+
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import io.github.mds08011.stow.wear.databinding.ActivityWearMainBinding
+
+/**
+ * Single circular control screen for Stow Wear.
+ *
+ * Launched directly or from the Wear OS Tile / watch-face Complication (with [EXTRA_AUTO_START]
+ * set so one tap on the watch face or Tile starts recording immediately without a second tap).
+ */
+class WearMainActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_AUTO_START = "auto_start"
+    }
+
+    private lateinit var binding: ActivityWearMainBinding
+    private var pendingStartAfterPermission = false
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            hasRecordPermission()
+        if (micGranted && pendingStartAfterPermission) {
+            pendingStartAfterPermission = false
+            startRecordingService()
+        } else {
+            pendingStartAfterPermission = false
+            renderState()
+            if (!micGranted) {
+                binding.tvStatus.text = "Mic permission required"
+            }
+        }
+    }
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == WearRecordingService.BROADCAST_STATE) {
+                renderState()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityWearMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        binding.btnRecord.setOnClickListener {
+            toggleRecording()
+        }
+
+        binding.btnRetry.setOnClickListener {
+            startForegroundAction(WearRecordingService.ACTION_RETRY_PENDING, forceRetry = true)
+        }
+
+        if (savedInstanceState == null) {
+            handleLaunchIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(WearRecordingService.BROADCAST_STATE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(stateReceiver, filter)
+        }
+        renderState()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try {
+            unregisterReceiver(stateReceiver)
+        } catch (_: Exception) {
+        }
+        binding.chronometer.stop()
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
+            intent.removeExtra(EXTRA_AUTO_START)
+            toggleRecording()
+        }
+    }
+
+    private fun toggleRecording() {
+        if (WearRecordingService.isCapturing()) {
+            try {
+                startService(
+                    Intent(this, WearRecordingService::class.java).apply {
+                        action = WearRecordingService.ACTION_STOP
+                    }
+                )
+            } catch (_: Exception) {
+                binding.tvStatus.text = "Could not stop — try again"
+            }
+            return
+        }
+        if (hasRecordPermission()) {
+            startRecordingService()
+        } else {
+            pendingStartAfterPermission = true
+            requestRequiredPermissions()
+        }
+    }
+
+    private fun startRecordingService() {
+        startForegroundAction(WearRecordingService.ACTION_START)
+    }
+
+    private fun startForegroundAction(actionName: String, forceRetry: Boolean = false) {
+        val intent = Intent(this, WearRecordingService::class.java).apply {
+            action = actionName
+            if (forceRetry) putExtra(WearRecordingService.EXTRA_FORCE_RETRY, true)
+        }
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (_: Exception) {
+            binding.tvStatus.text = "Could not start — try again"
+        }
+    }
+
+    private fun hasRecordPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestRequiredPermissions() {
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !WearAudioQueueStore.hasAskedNotificationPermission(this)
+        ) {
+            WearAudioQueueStore.markAskedNotificationPermission(this)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun renderState() {
+        val state = WearRecordingService.liveState
+        val waiting = WearAudioQueueStore.waitingCount(this)
+
+        when (state) {
+            WearRecordingService.LIVE_RECORDING -> {
+                binding.tvHeader.visibility = View.GONE
+                binding.chronometer.visibility = View.VISIBLE
+                binding.chronometer.base = WearRecordingService.liveStartElapsed
+                binding.chronometer.start()
+                binding.btnRecord.setBackgroundResource(R.drawable.btn_record_active)
+                binding.btnRecord.setImageResource(R.drawable.ic_stop)
+                binding.btnRecord.contentDescription = "Stop recording"
+                binding.btnRecord.isEnabled = true
+                binding.tvStatus.text = "Tap to stop"
+                binding.btnRetry.visibility = View.GONE
+            }
+            WearRecordingService.LIVE_SENDING -> {
+                binding.chronometer.stop()
+                binding.chronometer.visibility = View.GONE
+                binding.tvHeader.visibility = View.VISIBLE
+                binding.btnRecord.setBackgroundResource(R.drawable.btn_record_idle)
+                binding.btnRecord.setImageResource(R.drawable.ic_stat_mic)
+                binding.btnRecord.contentDescription = "Start recording"
+                binding.btnRecord.isEnabled = true
+                binding.tvStatus.text = WearRecordingService.liveStatusText
+                binding.btnRetry.visibility = View.GONE
+            }
+            else -> {
+                binding.chronometer.stop()
+                binding.chronometer.visibility = View.GONE
+                binding.tvHeader.visibility = View.VISIBLE
+                binding.btnRecord.setBackgroundResource(R.drawable.btn_record_idle)
+                binding.btnRecord.setImageResource(R.drawable.ic_stat_mic)
+                binding.btnRecord.contentDescription = "Start recording"
+                binding.btnRecord.isEnabled = true
+                binding.tvStatus.text = WearRecordingService.liveStatusText
+                if (waiting > 0) {
+                    binding.btnRetry.visibility = View.VISIBLE
+                    binding.btnRetry.text = if (waiting == 1) "Retry 1" else "Retry $waiting"
+                } else {
+                    binding.btnRetry.visibility = View.GONE
+                }
+            }
+        }
+    }
+}

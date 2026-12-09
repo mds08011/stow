@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import android.content.pm.ServiceInfo
+import io.github.mds08011.stow.wearcommon.WearProtocol
 import okhttp3.*
 import java.io.File
 import java.io.IOException
@@ -52,10 +53,17 @@ class RecordingService : Service() {
         const val ACTION_PAUSE = "ACTION_PAUSE"
         const val ACTION_RESUME = "ACTION_RESUME"
         const val ACTION_RETRY_UPLOAD = "ACTION_RETRY_UPLOAD"
+        const val ACTION_INGEST_WATCH_AUDIO = "ACTION_INGEST_WATCH_AUDIO"
         const val EXTRA_API_KEY = "EXTRA_API_KEY"
         const val EXTRA_JARGON = "EXTRA_JARGON"
         /** When true, skip clipboard so the UI can polish first, then copy the final text. */
         const val EXTRA_DEFER_CLIPBOARD = "EXTRA_DEFER_CLIPBOARD"
+        const val EXTRA_WATCH_FILE_PATH = "EXTRA_WATCH_FILE_PATH"
+        const val EXTRA_WATCH_DURATION = "EXTRA_WATCH_DURATION"
+        const val EXTRA_WATCH_NOTE_ID = "EXTRA_WATCH_NOTE_ID"
+        const val EXTRA_WATCH_NODE_ID = "EXTRA_WATCH_NODE_ID"
+        /** Watch dictations stay raw-only even when Phone Stow has auto-polish enabled. */
+        const val EXTRA_SKIP_AUTO_POLISH = "EXTRA_SKIP_AUTO_POLISH"
         
         const val BROADCAST_STATE = "io.github.mds08011.stow.STATE_UPDATE"
         const val EXTRA_STATE = "EXTRA_STATE"
@@ -71,6 +79,8 @@ class RecordingService : Service() {
         const val PREFS_NAME = "StowPrefs"
         /** Set when a transcription was saved but no UI has shown it yet. */
         const val PREF_PENDING_RESULT_ID = "pending_result_id"
+        /** True when the pending result came from Stow Wear and must stay raw-only. */
+        const val PREF_PENDING_RESULT_RAW_ONLY = "pending_result_raw_only"
         /** MainActivity keeps this current so the service knows whether to notify. */
         const val PREF_UI_VISIBLE = "ui_visible"
         /**
@@ -186,6 +196,7 @@ class RecordingService : Service() {
         /** Groq's free tier rejects larger uploads; stay clear of the 25 MB ceiling. */
         private const val MAX_UPLOAD_BYTES = 24L * 1024 * 1024
         const val AUDIO_FILE_PREFIX = "audio_"
+        const val WATCH_FILE_PREFIX = "audio_watch_"
         const val AUDIO_FILE_SUFFIX = ".m4a"
         private const val RETRY_DELAY_MILLIS = 2000L
         /** Longer than AudioTranscriber's 5-minute read timeout; renewed per upload. */
@@ -323,6 +334,91 @@ class RecordingService : Service() {
         const val STATE_RESUMED = "STATE_RESUMED"
         /** Follow-up once the routed device is known, so STATE_RECORDING stays instant. */
         const val STATE_ROUTE = "STATE_ROUTE"
+
+        private data class WatchOrigin(val noteId: String, val nodeId: String)
+
+        private val watchOrigins = java.util.concurrent.ConcurrentHashMap<String, WatchOrigin>()
+
+        internal fun isWatchAudioFile(path: String): Boolean =
+            File(path).name.startsWith(WATCH_FILE_PREFIX)
+
+        /**
+         * Hands a completed recording received from Stow Wear into [RecordingService].
+         * If Android 12+ refuses a background foreground-service start (e.g. battery
+         * optimization not yet disabled), the file is still queued in [UploadQueue] so
+         * opening Stow sends it automatically and nothing is lost.
+         */
+        fun ingestWatchAudio(
+            context: Context,
+            file: File,
+            durationSeconds: Int,
+            noteId: String,
+            nodeId: String
+        ) {
+            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId)
+            val intent = Intent(context, RecordingService::class.java).apply {
+                action = ACTION_INGEST_WATCH_AUDIO
+                putExtra(EXTRA_WATCH_FILE_PATH, file.absolutePath)
+                putExtra(EXTRA_WATCH_DURATION, durationSeconds)
+                putExtra(EXTRA_WATCH_NOTE_ID, noteId)
+                putExtra(EXTRA_WATCH_NODE_ID, nodeId)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "Background watch ingest refused; queuing for next open", e)
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
+                UploadQueue.update(prefs) { UploadQueue.addOrMoveToBack(it, item) }
+                prefs.edit().putBoolean(PREF_FAILED_AUTO_SEND, true).apply()
+                WearStatusSender.send(
+                    context,
+                    nodeId,
+                    noteId,
+                    WearProtocol.STATUS_QUEUED,
+                    "Saved on phone — open Stow"
+                )
+                notifyWatchQueuedFallback(context)
+            }
+        }
+
+        private fun notifyWatchQueuedFallback(context: Context) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val manager = context.getSystemService(NotificationManager::class.java)
+                    manager.createNotificationChannel(
+                        NotificationChannel(
+                            RESULT_CHANNEL_ID,
+                            "Stow Transcription Ready",
+                            NotificationManager.IMPORTANCE_DEFAULT
+                        )
+                    )
+                }
+                val pendingIntent = PendingIntent.getActivity(
+                    context,
+                    FAILED_NOTIFICATION_ID,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val text = "Watch note saved on phone. Tap to open Stow and transcribe."
+                val notification = NotificationCompat.Builder(context, RESULT_CHANNEL_ID)
+                    .setContentTitle("Watch note received")
+                    .setContentText(text)
+                    .setSmallIcon(R.drawable.ic_stat_mic)
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true)
+                    .build()
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                    .notify(FAILED_NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     /** Recordings still to send in the current run of retries, after the one in flight. */
@@ -367,6 +463,7 @@ class RecordingService : Service() {
                     deferClipboard = intent.getBooleanExtra(EXTRA_DEFER_CLIPBOARD, false)
                     retryUpload(quiet = intent.getBooleanExtra(EXTRA_QUIET, false))
                 }
+                ACTION_INGEST_WATCH_AUDIO -> ingestWatchAudioCommand(intent)
             }
             // A stop, pause or resume that found nothing to act on, for instance from a
             // screen whose state was stale. Do not leave the service started for it.
@@ -480,7 +577,10 @@ class RecordingService : Service() {
         }
 
         // A new take supersedes any unclaimed previous result.
-        prefs().edit().remove(PREF_PENDING_RESULT_ID).apply()
+        prefs().edit()
+            .remove(PREF_PENDING_RESULT_ID)
+            .remove(PREF_PENDING_RESULT_RAW_ONLY)
+            .apply()
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .cancel(RESULT_NOTIFICATION_ID)
 
@@ -843,6 +943,15 @@ class RecordingService : Service() {
     ) {
         // On the calling thread, at once: the audio is on record and the run is over.
         recordUploadFailure(file, durationSeconds, retryAfterSeconds, autoSend)
+        watchOrigins[file.absolutePath]?.let { origin ->
+            val status = if (autoSend == true) WearProtocol.STATUS_QUEUED else WearProtocol.STATUS_ERROR
+            val detail = if (autoSend == true) {
+                "Queued on phone — will retry"
+            } else {
+                WearProtocol.previewSnippet(message, maxLen = 80)
+            }
+            WearStatusSender.send(this@RecordingService, origin.nodeId, origin.noteId, status, detail)
+        }
         val landed = runSuccesses
         synchronized(chainLock) {
             retryRun.clear()
@@ -1052,6 +1161,94 @@ class RecordingService : Service() {
     }
 
     /**
+     * Ingests a watch-recorded .m4a into the phone's existing upload/retry/history pipeline.
+     * Reuses the phone's API key, Jargon Dictionary, Turbo/Large fallback, and offline queue.
+     */
+    private fun ingestWatchAudioCommand(intent: Intent) {
+        createNotificationChannel()
+        if (!isRecording) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    RECORDING_NOTIFICATION_ID,
+                    buildUploadingNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(RECORDING_NOTIFICATION_ID, buildUploadingNotification())
+            }
+        }
+
+        val path = intent.getStringExtra(EXTRA_WATCH_FILE_PATH)
+        val durationSeconds = intent.getIntExtra(EXTRA_WATCH_DURATION, 0).coerceAtLeast(0)
+        val noteId = intent.getStringExtra(EXTRA_WATCH_NOTE_ID).orEmpty()
+        val nodeId = intent.getStringExtra(EXTRA_WATCH_NODE_ID).orEmpty()
+        val file = path?.let { File(it) }
+        if (file == null || !file.exists() || file.length() == 0L) {
+            stopIfIdle()
+            return
+        }
+
+        val prefs = prefs()
+        apiKey = prefs.getString("api_key", "").orEmpty()
+        jargon = prefs.getString("api_jargon", "").orEmpty()
+        deferClipboard = true
+
+        routes[file.absolutePath] = WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
+        if (noteId.isNotBlank() && nodeId.isNotBlank()) {
+            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId)
+        }
+
+        if (apiKey.isBlank()) {
+            recordUploadFailure(file, durationSeconds, autoSend = false)
+            if (noteId.isNotBlank() && nodeId.isNotBlank()) {
+                WearStatusSender.send(
+                    this,
+                    nodeId,
+                    noteId,
+                    WearProtocol.STATUS_ERROR,
+                    "Add Groq API key in Stow on phone"
+                )
+            }
+            if (!prefs.getBoolean(PREF_UI_VISIBLE, false)) {
+                showUploadFailedNotification("Watch note saved, but your Groq API key is missing.")
+            }
+            stopIfIdle()
+            return
+        }
+
+        val joined = synchronized(chainLock) {
+            quietRun = false
+            if (uploadInFlight) {
+                val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
+                UploadQueue.update(prefs) { UploadQueue.addOrMoveToBack(it, item) }
+                retryRun.add(item)
+                true
+            } else {
+                uploadInFlight = true
+                retryRun.clear()
+                runSuccesses = 0
+                false
+            }
+        }
+        settleLiveState()
+        if (!isRecording) broadcastState(STATE_LOADING)
+
+        if (joined) {
+            if (noteId.isNotBlank() && nodeId.isNotBlank()) {
+                WearStatusSender.send(this, nodeId, noteId, WearProtocol.STATUS_QUEUED, "Waiting in phone queue")
+            }
+        } else {
+            try {
+                markRecordingPending(file, durationSeconds)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+            sendAudioToGroq(file, durationSeconds)
+        }
+        restoreUploadingNotification()
+    }
+
+    /**
      * Sends one recording. [model] is null for a fresh send, and the model is then chosen
      * from the usage count (see [GroqUsage.chooseModel]): turbo, or large when turbo is
      * out, or the other way round. The network retry keeps the model it had. A 429 tries
@@ -1065,6 +1262,17 @@ class RecordingService : Service() {
         switched: Boolean = false
     ) {
         acquireUploadWakeLock()
+
+        if (attempt == 0 && !switched) {
+            watchOrigins[file.absolutePath]?.let { origin ->
+                WearStatusSender.send(
+                    this,
+                    origin.nodeId,
+                    origin.noteId,
+                    WearProtocol.STATUS_TRANSCRIBING
+                )
+            }
+        }
 
         if (!isNetworkAvailable()) {
             failUpload(file, durationSeconds, "Error: No active internet connection found.", autoSend = true)
@@ -1215,7 +1423,11 @@ class RecordingService : Service() {
                         failUpload(file, durationSeconds, "Error parsing response")
                         return
                     }
-                    val route = routes[file.absolutePath]
+                    val route = routes[file.absolutePath] ?: if (isWatchAudioFile(file.absolutePath)) {
+                        WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
+                    } else {
+                        null
+                    }
                     entry = TranscriptionHistory.add(
                         context = this@RecordingService,
                         rawText = parsed.text,
@@ -1235,6 +1447,17 @@ class RecordingService : Service() {
                     return
                 }
                 val text = parsed.text
+                val watchOrigin = watchOrigins.remove(file.absolutePath)
+                val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
+                if (watchOrigin != null) {
+                    WearStatusSender.send(
+                        this@RecordingService,
+                        watchOrigin.nodeId,
+                        watchOrigin.noteId,
+                        WearProtocol.STATUS_DONE,
+                        WearProtocol.previewSnippet(text)
+                    )
+                }
 
                 // The note is saved. From here nothing may send this recording back to
                 // the queue: a retry would upload it again and save it a second time.
@@ -1249,7 +1472,12 @@ class RecordingService : Service() {
                         // A quiet run's notes are not handed to the screen: they wait in
                         // History. Read again for the last note, which may have been
                         // joined by a recording since.
-                        if (!quietRun) prefs().edit().putString(PREF_PENDING_RESULT_ID, entry.id).apply()
+                        if (!quietRun) {
+                            prefs().edit()
+                                .putString(PREF_PENDING_RESULT_ID, entry.id)
+                                .putBoolean(PREF_PENDING_RESULT_RAW_ONLY, isWatchNote)
+                                .apply()
+                        }
                         storeRawResponse(entry.id, responseBody)
                         android.util.Log.i(
                             TAG,
@@ -1326,7 +1554,8 @@ class RecordingService : Service() {
                             newTotalUsage,
                             durationSeconds,
                             entry?.id,
-                            batchCount = batch
+                            batchCount = batch,
+                            skipAutoPolish = isWatchNote
                         )
 
                         // Clipboard writes are blocked for background apps on Android 10+,
@@ -1359,7 +1588,8 @@ class RecordingService : Service() {
         usage: Int = -1,
         durationSeconds: Int = -1,
         entryId: String? = null,
-        batchCount: Int = 0
+        batchCount: Int = 0,
+        skipAutoPolish: Boolean = false
     ) {
         // An error or a success changes what the service is doing, so the live state is
         // worked out again here, before the broadcast, and not at each exit.
@@ -1386,6 +1616,9 @@ class RecordingService : Service() {
             }
             if (batchCount > 1) {
                 putExtra(EXTRA_BATCH_COUNT, batchCount)
+            }
+            if (skipAutoPolish) {
+                putExtra(EXTRA_SKIP_AUTO_POLISH, true)
             }
         }
         sendBroadcast(intent)
