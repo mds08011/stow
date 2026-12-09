@@ -386,6 +386,62 @@ class RecordingService : Service() {
             }
         }
 
+        /**
+         * Posts the "Transcription ready" notification with a one-tap "Copy" action
+         * (via [QuickCopyActivity]) so the user can copy without switching away from Moshi.
+         */
+        fun showResultReadyNotification(context: Context, text: String, entryId: String? = null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val manager = context.getSystemService(NotificationManager::class.java)
+                    manager.createNotificationChannel(
+                        NotificationChannel(
+                            RESULT_CHANNEL_ID,
+                            "Stow Transcription Ready",
+                            NotificationManager.IMPORTANCE_DEFAULT
+                        )
+                    )
+                }
+                val openIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                val pendingIntent = PendingIntent.getActivity(
+                    context,
+                    0,
+                    openIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val preview = text.replace('\n', ' ').trim().let {
+                    if (it.length <= 80) it else it.take(80).trimEnd() + "…"
+                }
+                val builder = NotificationCompat.Builder(context, RESULT_CHANNEL_ID)
+                    .setContentTitle("Transcription ready")
+                    .setContentText(preview)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
+                    .setSmallIcon(android.R.drawable.ic_menu_edit)
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true)
+
+                if (!entryId.isNullOrBlank()) {
+                    val copyIntent = Intent(context, QuickCopyActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                        putExtra(EXTRA_ENTRY_ID, entryId)
+                    }
+                    val copyPendingIntent = PendingIntent.getActivity(
+                        context,
+                        RESULT_NOTIFICATION_ID + 100,
+                        copyIntent,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    builder.addAction(android.R.drawable.ic_menu_set_as, "Copy", copyPendingIntent)
+                }
+
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.notify(RESULT_NOTIFICATION_ID, builder.build())
+            } catch (_: Exception) {
+            }
+        }
+
         private fun notifyWatchQueuedFallback(context: Context) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1526,7 +1582,7 @@ class RecordingService : Service() {
                         // in History. It is counted into the next result's message, and
                         // the notification says so now.
                         landedUnseen += landed
-                        if (entry != null) showResultReadyNotification(text)
+                        if (entry != null) showResultReadyNotification(text, entry.id)
                     } else if (quietRun) {
                         quietRun = false
                         val batch = landed + landedUnseen
@@ -1535,7 +1591,7 @@ class RecordingService : Service() {
                         // Away from the screen, the note is the only sign it was sent.
                         // Tapping it opens Stow as it was, with the note in History.
                         if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
-                            showResultReadyNotification(text)
+                            showResultReadyNotification(text, entry.id)
                         }
                     } else {
                         val batch = landed + landedUnseen
@@ -1562,7 +1618,7 @@ class RecordingService : Service() {
                         // so a notification is the only way to hand the result back when
                         // the UI is gone.
                         if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
-                            showResultReadyNotification(text)
+                            showResultReadyNotification(text, entry.id)
                         }
                     }
                     stopIfIdle()
@@ -1655,32 +1711,8 @@ class RecordingService : Service() {
         }
     }
 
-    private fun showResultReadyNotification(text: String) {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val preview = text.replace('\n', ' ').trim().let {
-            if (it.length <= 80) it else it.take(80).trimEnd() + "…"
-        }
-
-        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
-            .setContentTitle("Transcription ready")
-            .setContentText(preview)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
-            .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .build()
-
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(RESULT_NOTIFICATION_ID, notification)
+    private fun showResultReadyNotification(text: String, entryId: String? = null) {
+        showResultReadyNotification(this, text, entryId)
     }
 
     private fun createNotificationChannel() {

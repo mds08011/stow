@@ -40,6 +40,8 @@
             android:layout_marginBottom="4dp"
             android:background="@drawable/btn_record_idle"
             android:contentDescription="Start recording"
+            android:focusable="true"
+            android:focusedByDefault="true"
             android:padding="18dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_stat_mic" />

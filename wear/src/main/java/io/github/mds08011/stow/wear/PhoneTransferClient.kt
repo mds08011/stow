@@ -1,11 +1,14 @@
 package io.github.mds08011.stow.wear
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
+import io.github.mds08011.stow.wearcommon.GroqWhisperClient
 import io.github.mds08011.stow.wearcommon.WearPendingQueue
 import io.github.mds08011.stow.wearcommon.WearProtocol
 import java.io.File
@@ -14,33 +17,49 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Streams queued .m4a recordings from the watch to Phone Stow over Wearable ChannelClient.
+ * Coordinates delivery of watch recordings and standalone transcripts:
  *
- * Only closes the channel's [OutputStream] on send (never forcefully closing the channel
- * mid-delivery) and keeps the local watch file queued until Phone Stow confirms receipt via
- * [WearProtocol.STATUS_RECEIVED] (or a later status). If an ACK never arrives within
- * [ACK_RETRY_COOLDOWN_MS] (or the user taps Retry), the file is resent safely — Phone Stow
- * deduplicates by noteId.
+ * 1. Completed standalone transcripts sync over MessageClient to any reachable Phone Stow node
+ *    (Bluetooth OR Wear Cloud Sync over LTE/Wi-Fi).
+ * 2. Queued .m4a recordings prefer a nearby (Bluetooth) Phone Stow node via ChannelClient
+ *    for lowest watch battery use.
+ * 3. When no nearby Bluetooth phone node is present (phone left behind, even if Cloud Sync
+ *    lists a non-nearby node), queued .m4a recordings transcribe directly to Groq over the
+ *    watch's LTE/Wi-Fi connection and immediately push the resulting text to any reachable
+ *    phone node (or hold it in [WearCompletedTranscriptStore] until reconnected).
  */
 object PhoneTransferClient {
 
     private const val TAG = "StowWearTransfer"
-    private const val CAPABILITY_TIMEOUT_SECONDS = 5L
+    private const val CAPABILITY_TIMEOUT_SECONDS = 4L
     private const val CHANNEL_TIMEOUT_SECONDS = 15L
+    private const val MESSAGE_TIMEOUT_SECONDS = 10L
     private const val ACK_RETRY_COOLDOWN_MS = 20_000L
 
     private val transferLock = Any()
     private val awaitingAckAtElapsed = ConcurrentHashMap<String, Long>()
+    private val awaitingSyncAckAtElapsed = ConcurrentHashMap<String, Long>()
 
     sealed class FlushResult {
         data class Sent(val count: Int, val lastNoteId: String?) : FlushResult()
+        data class SyncedTranscripts(val count: Int) : FlushResult()
+        data class TranscribedDirectly(
+            val count: Int,
+            val lastNoteId: String?,
+            val lastText: String,
+            val syncedToPhone: Boolean
+        ) : FlushResult()
         data class Waiting(val reason: String, val remaining: Int, val sentBeforeFailure: Int) : FlushResult()
     }
 
-    private sealed class PhoneNodeLookup {
-        data class Found(val nodeId: String) : PhoneNodeLookup()
-        data class Missing(val reason: String) : PhoneNodeLookup()
-    }
+    private data class PhoneNodes(
+        /** Direct Bluetooth neighbor — required for ChannelClient audio streaming. */
+        val nearbyNodeId: String?,
+        /** Nearby or Wear Cloud Sync reachable node — sufficient for small transcript messages. */
+        val anyReachableNodeId: String?,
+        /** Human-readable reason when Phone Stow is not reachable at all. */
+        val missingReason: String
+    )
 
     fun markAcknowledged(noteId: String) {
         awaitingAckAtElapsed.remove(noteId)
@@ -50,8 +69,17 @@ object PhoneTransferClient {
         awaitingAckAtElapsed.remove(noteId)
     }
 
+    fun markTranscriptSynced(noteId: String) {
+        awaitingSyncAckAtElapsed.remove(noteId)
+    }
+
     fun isAwaitingFreshAck(noteId: String, nowElapsed: Long = SystemClock.elapsedRealtime()): Boolean {
         val sentAt = awaitingAckAtElapsed[noteId] ?: return false
+        return nowElapsed - sentAt < ACK_RETRY_COOLDOWN_MS
+    }
+
+    private fun isAwaitingFreshSyncAck(noteId: String, nowElapsed: Long): Boolean {
+        val sentAt = awaitingSyncAckAtElapsed[noteId] ?: return false
         return nowElapsed - sentAt < ACK_RETRY_COOLDOWN_MS
     }
 
@@ -62,19 +90,60 @@ object PhoneTransferClient {
     ): FlushResult = synchronized(transferLock) {
         val appContext = context.applicationContext
         val now = SystemClock.elapsedRealtime()
+        val nodes = findPhoneNodes(appContext)
+
+        // Sync any waiting standalone transcripts first (works over Bluetooth or Cloud Sync).
+        val pendingTranscriptsBefore = WearCompletedTranscriptStore.pendingCount(appContext)
+        val syncedTranscriptCount = if (nodes.anyReachableNodeId != null && pendingTranscriptsBefore > 0) {
+            syncCompletedTranscriptsToPhone(appContext, nodes.anyReachableNodeId, forceRetryAwaitingAck, now)
+        } else {
+            0
+        }
+
         val queue = WearAudioQueueStore.loadExisting(appContext)
         val eligible = if (forceRetryAwaitingAck) {
             queue
         } else {
             queue.filter { !isAwaitingFreshAck(it.noteId, now) }
         }
-        if (eligible.isEmpty()) return FlushResult.Sent(0, null)
 
-        val nodeId = when (val lookup = findPhoneNode(appContext)) {
-            is PhoneNodeLookup.Found -> lookup.nodeId
-            is PhoneNodeLookup.Missing -> return FlushResult.Waiting(lookup.reason, eligible.size, 0)
+        if (eligible.isEmpty()) {
+            return when {
+                syncedTranscriptCount > 0 -> FlushResult.SyncedTranscripts(syncedTranscriptCount)
+                pendingTranscriptsBefore > 0 && nodes.anyReachableNodeId == null ->
+                    FlushResult.Waiting(nodes.missingReason, pendingTranscriptsBefore, 0)
+                pendingTranscriptsBefore > 0 && forceRetryAwaitingAck ->
+                    FlushResult.Waiting("Could not sync to phone", pendingTranscriptsBefore, 0)
+                else -> FlushResult.Sent(0, null)
+            }
         }
 
+        // Path 1: Nearby Bluetooth Phone Stow — stream .m4a directly to phone.
+        if (nodes.nearbyNodeId != null) {
+            return streamAudioToPhone(appContext, nodes.nearbyNodeId, eligible, onItemSent)
+        }
+
+        // Path 2: No nearby Bluetooth phone — transcribe directly over watch LTE/Wi-Fi.
+        val apiKey = WearConfigStore.getApiKey(appContext)
+        val jargon = WearConfigStore.getJargon(appContext)
+        if (apiKey.isNotBlank() && isDirectInternetAvailable(appContext)) {
+            return transcribeDirectlyOverInternet(appContext, eligible, apiKey, jargon, onItemSent)
+        }
+
+        val reason = when {
+            apiKey.isBlank() && isDirectInternetAvailable(appContext) ->
+                "Open Stow on phone to sync key"
+            else -> nodes.missingReason
+        }
+        return FlushResult.Waiting(reason, eligible.size, 0)
+    }
+
+    private fun streamAudioToPhone(
+        appContext: Context,
+        nodeId: String,
+        eligible: List<WearPendingQueue.Item>,
+        onItemSent: (WearPendingQueue.Item) -> Unit
+    ): FlushResult {
         val channelClient = Wearable.getChannelClient(appContext)
         var sentCount = 0
         var lastNoteId: String? = null
@@ -99,8 +168,8 @@ object PhoneTransferClient {
                     CHANNEL_TIMEOUT_SECONDS,
                     TimeUnit.SECONDS
                 )
-                // Close only OutputStream so Play Services flushes the full stream to EOF
-                // before the phone closes the channel on its side.
+                // Close only OutputStream so Play Services flushes to EOF cleanly before
+                // the phone closes the channel on its side.
                 out.use { output ->
                     FileInputStream(file).use { input ->
                         input.copyTo(output, bufferSize = 16 * 1024)
@@ -114,16 +183,128 @@ object PhoneTransferClient {
                 onItemSent(item)
                 Log.i(TAG, "Streamed watch note ${item.noteId} (${item.durationSeconds}s) to node $nodeId")
             } catch (e: Exception) {
-                Log.w(TAG, "Transfer failed for ${item.noteId}", e)
+                Log.w(TAG, "Bluetooth transfer failed for ${item.noteId}", e)
                 val remaining = WearAudioQueueStore.waitingCount(appContext)
                 return FlushResult.Waiting("Waiting for phone", remaining, sentCount)
             }
         }
 
-        FlushResult.Sent(sentCount, lastNoteId)
+        return FlushResult.Sent(sentCount, lastNoteId)
     }
 
-    private fun findPhoneNode(context: Context): PhoneNodeLookup {
+    private fun transcribeDirectlyOverInternet(
+        appContext: Context,
+        eligible: List<WearPendingQueue.Item>,
+        apiKey: String,
+        jargon: String,
+        onItemSent: (WearPendingQueue.Item) -> Unit
+    ): FlushResult {
+        var doneCount = 0
+        var lastNoteId: String? = null
+        var lastText = ""
+
+        for (item in eligible) {
+            val file = File(item.path)
+            if (!file.exists() || file.length() == 0L) {
+                WearAudioQueueStore.acknowledgeById(appContext, item.noteId)
+                awaitingAckAtElapsed.remove(item.noteId)
+                continue
+            }
+
+            when (val result = GroqWhisperClient.transcribeBlocking(file, apiKey, jargon)) {
+                is GroqWhisperClient.Result.Success -> {
+                    val completed = WearProtocol.CompletedTranscript(
+                        noteId = item.noteId,
+                        rawText = result.parsed.text,
+                        durationSeconds = item.durationSeconds,
+                        timestampMillis = item.recordedAtMillis,
+                        model = result.model,
+                        avgLogprob = result.parsed.avgLogprob,
+                        maxNoSpeechProb = result.parsed.maxNoSpeechProb,
+                        maxCompressionRatio = result.parsed.maxCompressionRatio
+                    )
+                    WearCompletedTranscriptStore.enqueue(appContext, completed)
+                    WearAudioQueueStore.acknowledgeById(appContext, item.noteId)
+                    awaitingAckAtElapsed.remove(item.noteId)
+
+                    doneCount++
+                    lastNoteId = item.noteId
+                    lastText = result.parsed.text
+                    onItemSent(item)
+                    Log.i(TAG, "Transcribed watch note ${item.noteId} directly via ${result.model}")
+                }
+                is GroqWhisperClient.Result.Failure -> {
+                    Log.w(TAG, "Direct Groq upload failed for ${item.noteId}: ${result.message}")
+                    val remaining = WearAudioQueueStore.waitingCount(appContext)
+                    return FlushResult.Waiting(result.message, remaining, doneCount)
+                }
+            }
+        }
+
+        // Best-effort immediate sync over Cloud Sync or Bluetooth if a phone node is reachable.
+        var syncedNow = false
+        val postNodes = findPhoneNodes(appContext)
+        if (postNodes.anyReachableNodeId != null) {
+            syncedNow = syncCompletedTranscriptsToPhone(
+                appContext,
+                postNodes.anyReachableNodeId,
+                forceRetry = true,
+                nowElapsed = SystemClock.elapsedRealtime()
+            ) > 0
+        }
+
+        return FlushResult.TranscribedDirectly(
+            count = doneCount,
+            lastNoteId = lastNoteId,
+            lastText = lastText,
+            syncedToPhone = syncedNow
+        )
+    }
+
+    private fun syncCompletedTranscriptsToPhone(
+        appContext: Context,
+        nodeId: String,
+        forceRetry: Boolean,
+        nowElapsed: Long
+    ): Int {
+        val pending = WearCompletedTranscriptStore.load(appContext)
+        if (pending.isEmpty()) return 0
+        val messageClient = Wearable.getMessageClient(appContext)
+        var sent = 0
+
+        for (item in pending) {
+            if (!forceRetry && isAwaitingFreshSyncAck(item.noteId, nowElapsed)) continue
+            try {
+                val payload = WearProtocol.encodeTranscript(item)
+                Tasks.await(
+                    messageClient.sendMessage(nodeId, WearProtocol.TRANSCRIPT_MESSAGE_PATH, payload),
+                    MESSAGE_TIMEOUT_SECONDS,
+                    TimeUnit.SECONDS
+                )
+                awaitingSyncAckAtElapsed[item.noteId] = SystemClock.elapsedRealtime()
+                sent++
+                Log.i(TAG, "Pushed standalone transcript ${item.noteId} to phone node $nodeId")
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not sync standalone transcript ${item.noteId} yet", e)
+                break
+            }
+        }
+        return sent
+    }
+
+    private fun isDirectInternetAvailable(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findPhoneNodes(context: Context): PhoneNodes {
         return try {
             val capInfo = Tasks.await(
                 Wearable.getCapabilityClient(context)
@@ -131,9 +312,10 @@ object PhoneTransferClient {
                 CAPABILITY_TIMEOUT_SECONDS,
                 TimeUnit.SECONDS
             )
-            val node = capInfo.nodes.firstOrNull { it.isNearby } ?: capInfo.nodes.firstOrNull()
-            if (node != null) {
-                PhoneNodeLookup.Found(node.id)
+            val nearby = capInfo.nodes.firstOrNull { it.isNearby }?.id
+            val any = nearby ?: capInfo.nodes.firstOrNull()?.id
+            if (any != null) {
+                PhoneNodes(nearbyNodeId = nearby, anyReachableNodeId = any, missingReason = "Waiting for phone")
             } else {
                 val connected = try {
                     Tasks.await(
@@ -144,15 +326,12 @@ object PhoneTransferClient {
                 } catch (_: Exception) {
                     emptyList()
                 }
-                if (connected.isNotEmpty()) {
-                    PhoneNodeLookup.Missing("Update Stow on phone")
-                } else {
-                    PhoneNodeLookup.Missing("Waiting for phone")
-                }
+                val reason = if (connected.isNotEmpty()) "Update Stow on phone" else "Waiting for phone"
+                PhoneNodes(nearbyNodeId = null, anyReachableNodeId = null, missingReason = reason)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Phone node lookup failed", e)
-            PhoneNodeLookup.Missing("Waiting for phone")
+            PhoneNodes(nearbyNodeId = null, anyReachableNodeId = null, missingReason = "Waiting for phone")
         }
     }
 }

@@ -2,18 +2,23 @@ package io.github.mds08011.stow.wear
 
 import android.content.Context
 import android.os.PowerManager
+import android.util.Log
 import com.google.android.gms.wearable.CapabilityInfo
+import com.google.android.gms.wearable.DataEvent
+import com.google.android.gms.wearable.DataEventBuffer
+import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
 import io.github.mds08011.stow.wearcommon.WearProtocol
 
 /**
- * Receives status replies from Phone Stow and automatically flushes queued watch recordings
- * whenever Phone Stow comes back into Bluetooth range.
+ * Receives status replies and config updates from Phone Stow, and automatically flushes queued
+ * watch audio or standalone transcripts whenever Phone Stow comes back into Bluetooth range.
  */
 class WearStatusListenerService : WearableListenerService() {
 
     companion object {
+        private const val TAG = "StowWearStatusListener"
         private const val AUTO_FLUSH_WAKELOCK_MS = 2L * 60 * 1000
     }
 
@@ -23,11 +28,33 @@ class WearStatusListenerService : WearableListenerService() {
         WearRecordingService.onPhoneStatus(applicationContext, status)
     }
 
+    override fun onDataChanged(dataEvents: DataEventBuffer) {
+        val appContext = applicationContext
+        for (event in dataEvents) {
+            if (event.type == DataEvent.TYPE_CHANGED &&
+                event.dataItem.uri.path == WearProtocol.CONFIG_DATA_PATH
+            ) {
+                try {
+                    val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
+                    val apiKey = dataMap.getString(WearProtocol.CONFIG_KEY_API_KEY, "").orEmpty()
+                    val jargon = dataMap.getString(WearProtocol.CONFIG_KEY_JARGON, "").orEmpty()
+                    val updatedAt = dataMap.getLong(WearProtocol.CONFIG_KEY_UPDATED_AT, 0L)
+                    WearConfigStore.save(appContext, apiKey, jargon, updatedAt)
+                    Log.i(TAG, "Saved synced config from phone (hasKey=${apiKey.isNotBlank()})")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed reading synced config DataItem", e)
+                }
+            }
+        }
+    }
+
     override fun onCapabilityChanged(capabilityInfo: CapabilityInfo) {
         if (capabilityInfo.name != WearProtocol.CAPABILITY_PHONE_RECEIVER) return
         if (capabilityInfo.nodes.isEmpty()) return
         if (WearRecordingService.liveState != WearRecordingService.LIVE_IDLE) return
-        if (WearAudioQueueStore.waitingCount(applicationContext) == 0) return
+        val hasWork = WearAudioQueueStore.waitingCount(applicationContext) > 0 ||
+            WearCompletedTranscriptStore.pendingCount(applicationContext) > 0
+        if (!hasWork) return
 
         val appContext = applicationContext
         val wakeLock = try {

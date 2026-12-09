@@ -33,7 +33,8 @@ import java.util.concurrent.Executors
  *
  * Records 16 kHz mono AAC (.m4a) locally, attaches a Wear Ongoing Activity so the user can
  * lower their wrist mid-note and tap the mic indicator to return, checkpoints every recording
- * into [WearAudioQueueStore], and streams it to Phone Stow over Bluetooth.
+ * into [WearAudioQueueStore], and sends it to Phone Stow over Bluetooth or directly to Groq
+ * over LTE/Wi-Fi when the phone is left behind.
  */
 class WearRecordingService : Service() {
 
@@ -86,6 +87,11 @@ class WearRecordingService : Service() {
         var liveStatusText: String = "Tap to record"
             private set
 
+        /** Full transcript text from standalone LTE mode (or snippet from phone) for tap-to-read. */
+        @Volatile
+        var liveLastTranscript: String? = null
+            private set
+
         @Volatile
         var liveLastNoteId: String? = null
             private set
@@ -97,14 +103,32 @@ class WearRecordingService : Service() {
         fun isCapturing(): Boolean = liveState == LIVE_RECORDING
 
         fun onPhoneStatus(context: Context, status: WearProtocol.WatchStatus) {
+            if (status.state == WearProtocol.STATUS_SYNCED) {
+                PhoneTransferClient.markTranscriptSynced(status.noteId)
+                WearCompletedTranscriptStore.removeById(context, status.noteId)
+                if (liveState != LIVE_RECORDING) {
+                    val snippet = if (liveLastNoteId == status.noteId) {
+                        liveLastTranscript?.let { WearProtocol.previewSnippet(it, maxLen = 72) }
+                    } else {
+                        null
+                    }
+                    liveStatusText = if (!snippet.isNullOrBlank()) {
+                        "Synced: $snippet"
+                    } else {
+                        "Synced to phone"
+                    }
+                }
+                broadcastUpdate(context)
+                WearSurfaceUpdater.refreshAll(context)
+                return
+            }
+
             val isInterruptedTransfer = status.state == WearProtocol.STATUS_ERROR &&
                 status.detail.equals(TRANSFER_INTERRUPTED_DETAIL, ignoreCase = true)
 
             if (isInterruptedTransfer) {
-                // Transfer did not finish on phone: keep the local watch file for retry.
                 PhoneTransferClient.clearAwaitingAck(status.noteId)
             } else {
-                // Phone confirmed receipt (or rejected an empty clip): safe to clear watch copy.
                 PhoneTransferClient.markAcknowledged(status.noteId)
                 WearAudioQueueStore.acknowledgeById(context, status.noteId)
             }
@@ -123,11 +147,13 @@ class WearRecordingService : Service() {
                 else -> return
             }
 
-            // Do not let an older note's delayed reply overwrite the active recording or a newer note.
             val currentNote = liveLastNoteId
             if (liveState != LIVE_RECORDING && (currentNote == null || currentNote == status.noteId)) {
                 livePhoneStatusNoteId = status.noteId
                 liveStatusText = text
+                if (status.state == WearProtocol.STATUS_DONE && status.detail.isNotBlank()) {
+                    liveLastTranscript = status.detail
+                }
             }
             if (status.state == WearProtocol.STATUS_DONE) {
                 vibrateDone(context)
@@ -149,6 +175,22 @@ class WearRecordingService : Service() {
                         }
                     }
                 }
+                is PhoneTransferClient.FlushResult.SyncedTranscripts -> {
+                    liveStatusText = if (result.count == 1) {
+                        "Syncing 1 note to phone…"
+                    } else {
+                        "Syncing ${result.count} notes to phone…"
+                    }
+                }
+                is PhoneTransferClient.FlushResult.TranscribedDirectly -> {
+                    if (result.count > 0) {
+                        liveLastNoteId = result.lastNoteId
+                        liveLastTranscript = result.lastText
+                        val prefix = if (result.syncedToPhone) "Done: " else "Done (LTE): "
+                        liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
+                        vibrateDone(context)
+                    }
+                }
                 is PhoneTransferClient.FlushResult.Waiting -> {
                     if (result.remaining > 0) {
                         liveStatusText = "${result.reason} (${result.remaining} queued)"
@@ -164,16 +206,39 @@ class WearRecordingService : Service() {
             context.sendBroadcast(intent)
         }
 
+        private fun vibrator(context: Context): Vibrator? = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                    ?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        private fun vibrateStart(context: Context) {
+            try {
+                vibrator(context)?.vibrate(
+                    VibrationEffect.createOneShot(25L, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun vibrateStop(context: Context) {
+            try {
+                vibrator(context)?.vibrate(
+                    VibrationEffect.createWaveform(longArrayOf(0L, 20L, 45L, 20L), -1)
+                )
+            } catch (_: Exception) {
+            }
+        }
+
         private fun vibrateDone(context: Context) {
             try {
-                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
-                        ?.defaultVibrator
-                } else {
-                    @Suppress("DEPRECATION")
-                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                }
-                vibrator?.vibrate(
+                vibrator(context)?.vibrate(
                     VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
                 )
             } catch (_: Exception) {
@@ -270,7 +335,9 @@ class WearRecordingService : Service() {
             isRecording = true
             liveStartElapsed = startElapsed
             liveState = LIVE_RECORDING
+            liveLastTranscript = null
             liveStatusText = "Recording…"
+            vibrateStart(this)
             broadcastUpdate(this)
             WearSurfaceUpdater.refreshAll(this)
         } catch (e: Exception) {
@@ -316,7 +383,6 @@ class WearRecordingService : Service() {
                 mediaRecorder?.release()
             } catch (_: Exception) {
             }
-            // A file whose stop() failed is corrupt/unplayable; remove it unconditionally.
             file?.delete()
             mediaRecorder = null
             currentFile = null
@@ -335,6 +401,7 @@ class WearRecordingService : Service() {
         currentFile = null
         currentNoteId = null
         isRecording = false
+        vibrateStop(this)
 
         if (file == null || !file.exists() || file.length() == 0L || noteId == null) {
             file?.delete()
@@ -376,7 +443,9 @@ class WearRecordingService : Service() {
             stopIfIdle()
             return
         }
-        if (WearAudioQueueStore.waitingCount(this) == 0) {
+        val nothingWaiting = WearAudioQueueStore.waitingCount(this) == 0 &&
+            WearCompletedTranscriptStore.pendingCount(this) == 0
+        if (nothingWaiting) {
             liveStatusText = "Tap to record"
             settleState()
             broadcastUpdate(this)
@@ -389,12 +458,10 @@ class WearRecordingService : Service() {
 
     private fun flushPendingAsync(forceRetry: Boolean) {
         if (isSending) {
-            // A second recording finished while the first is still streaming: flag another
-            // drain pass so it goes out immediately after the current pass completes.
             needsReflush = true
             if (forceRetry) pendingForceRetry = true
             settleState()
-            liveStatusText = "Sending to phone…"
+            liveStatusText = "Sending…"
             updateNotification(buildSendingNotification())
             broadcastUpdate(this)
             WearSurfaceUpdater.refreshAll(this)
@@ -405,7 +472,7 @@ class WearRecordingService : Service() {
         needsReflush = false
         pendingForceRetry = false
         liveState = LIVE_SENDING
-        liveStatusText = "Sending to phone…"
+        liveStatusText = "Sending…"
         updateNotification(buildSendingNotification())
         broadcastUpdate(this)
         WearSurfaceUpdater.refreshAll(this)
@@ -448,6 +515,22 @@ class WearRecordingService : Service() {
                                     } else {
                                         "Sent ${result.count} notes to phone"
                                     }
+                                }
+                            }
+                            is PhoneTransferClient.FlushResult.SyncedTranscripts -> {
+                                liveStatusText = if (result.count == 1) {
+                                    "Syncing 1 note to phone…"
+                                } else {
+                                    "Syncing ${result.count} notes to phone…"
+                                }
+                            }
+                            is PhoneTransferClient.FlushResult.TranscribedDirectly -> {
+                                if (result.count > 0) {
+                                    liveLastNoteId = result.lastNoteId
+                                    liveLastTranscript = result.lastText
+                                    val prefix = if (result.syncedToPhone) "Done: " else "Done (LTE): "
+                                    liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
+                                    vibrateDone(this@WearRecordingService)
                                 }
                             }
                             is PhoneTransferClient.FlushResult.Waiting -> {
@@ -527,7 +610,7 @@ class WearRecordingService : Service() {
     private fun buildSendingNotification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Stow")
-            .setContentText("Sending to phone…")
+            .setContentText("Sending / transcribing…")
             .setSmallIcon(R.drawable.ic_stat_mic)
             .setOngoing(true)
             .build()

@@ -1,6 +1,7 @@
 package io.github.mds08011.stow.wear
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -19,6 +22,7 @@ import io.github.mds08011.stow.wear.databinding.ActivityWearMainBinding
  *
  * Launched directly or from the Wear OS Tile / watch-face Complication (with [EXTRA_AUTO_START]
  * set so one tap on the watch face or Tile starts recording immediately without a second tap).
+ * Focuses [btnRecord] by default so Wear OS double-pinch triggers record/stop one-handed.
  */
 class WearMainActivity : ComponentActivity() {
 
@@ -59,12 +63,21 @@ class WearMainActivity : ComponentActivity() {
         binding = ActivityWearMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        WearConfigStore.pullFromDataLayerAsync(this)
+
         binding.btnRecord.setOnClickListener {
             toggleRecording()
         }
 
         binding.btnRetry.setOnClickListener {
             startForegroundAction(WearRecordingService.ACTION_RETRY_PENDING, forceRetry = true)
+        }
+
+        binding.tvStatus.setOnClickListener {
+            val full = WearRecordingService.liveLastTranscript
+            if (!full.isNullOrBlank() && WearRecordingService.liveState == WearRecordingService.LIVE_IDLE) {
+                showTranscriptDialog(full)
+            }
         }
 
         if (savedInstanceState == null) {
@@ -87,6 +100,12 @@ class WearMainActivity : ComponentActivity() {
             registerReceiver(stateReceiver, filter)
         }
         renderState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Keep the primary button focused for Wear OS double-pinch gesture activation.
+        binding.btnRecord.requestFocus()
     }
 
     override fun onStop() {
@@ -157,9 +176,27 @@ class WearMainActivity : ComponentActivity() {
         permissionLauncher.launch(perms.toTypedArray())
     }
 
+    private fun showTranscriptDialog(text: String) {
+        val density = resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (16 * density).toInt()
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(padH, padV, padH, padV)
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
     private fun renderState() {
         val state = WearRecordingService.liveState
-        val waiting = WearAudioQueueStore.waitingCount(this)
+        val waitingAudio = WearAudioQueueStore.waitingCount(this)
+        val unsyncedText = WearCompletedTranscriptStore.pendingCount(this)
 
         when (state) {
             WearRecordingService.LIVE_RECORDING -> {
@@ -194,11 +231,18 @@ class WearMainActivity : ComponentActivity() {
                 binding.btnRecord.contentDescription = "Start recording"
                 binding.btnRecord.isEnabled = true
                 binding.tvStatus.text = WearRecordingService.liveStatusText
-                if (waiting > 0) {
-                    binding.btnRetry.visibility = View.VISIBLE
-                    binding.btnRetry.text = if (waiting == 1) "Retry 1" else "Retry $waiting"
-                } else {
-                    binding.btnRetry.visibility = View.GONE
+                when {
+                    waitingAudio > 0 -> {
+                        binding.btnRetry.visibility = View.VISIBLE
+                        binding.btnRetry.text = if (waitingAudio == 1) "Retry 1" else "Retry $waitingAudio"
+                    }
+                    unsyncedText > 0 -> {
+                        binding.btnRetry.visibility = View.VISIBLE
+                        binding.btnRetry.text = if (unsyncedText == 1) "Sync 1" else "Sync $unsyncedText"
+                    }
+                    else -> {
+                        binding.btnRetry.visibility = View.GONE
+                    }
                 }
             }
         }

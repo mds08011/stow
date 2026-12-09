@@ -431,6 +431,7 @@ class MainActivity : AppCompatActivity() {
         // Last: registering reports the current network at once, which is how Stow coming
         // to the front sends what is waiting.
         watchNetwork()
+        WearConfigSync.sync(this)
     }
 
     /**
@@ -2236,6 +2237,7 @@ class MainActivity : AppCompatActivity() {
                     if (polishModel == TranscriptionPolisher.MODEL) "" else polishModel
                 )
                 .apply()
+            WearConfigSync.sync(this, force = true)
             dialog.dismiss()
         }
 
@@ -2267,6 +2269,7 @@ class MainActivity : AppCompatActivity() {
             sharedPreferences.edit()
                 .putString("api_jargon", jargonText)
                 .apply()
+            WearConfigSync.sync(this, force = true)
             dialog.dismiss()
         }
 

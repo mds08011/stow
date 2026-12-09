@@ -1,10 +1,12 @@
 package io.github.mds08011.stow
 
 import android.content.Context
+import android.content.Intent
 import android.os.PowerManager
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.ChannelClient
+import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import io.github.mds08011.stow.wearcommon.WearProtocol
@@ -13,12 +15,15 @@ import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 /**
- * Receives 16 kHz mono AAC recordings streamed from Stow Wear over Wearable ChannelClient
- * and hands them into [RecordingService] for Groq transcription and History storage.
+ * Receives two kinds of watch-originated handoffs from Stow Wear:
+ * 1. Raw 16 kHz mono AAC recordings over Wearable ChannelClient (Bluetooth-tethered mode),
+ *    handed into [RecordingService] for Groq transcription.
+ * 2. Completed transcripts over Wearable MessageClient (standalone LTE/Wi-Fi mode), saved
+ *    directly into [TranscriptionHistory] with a "Transcription ready" + Copy notification.
  *
  * Streams synchronously on WearableListenerService's background HandlerThread while holding
  * a bounded WakeLock so GMSCore keeps the service bound and the CPU stays awake until the
- * file is safely on disk and handed to [RecordingService].
+ * file is safely on disk.
  */
 class WearAudioListenerService : WearableListenerService() {
 
@@ -41,6 +46,70 @@ class WearAudioListenerService : WearableListenerService() {
         }
     }
 
+    override fun onMessageReceived(messageEvent: MessageEvent) {
+        if (messageEvent.path != WearProtocol.TRANSCRIPT_MESSAGE_PATH) return
+        val transcript = WearProtocol.decodeTranscript(messageEvent.data) ?: return
+        val appContext = applicationContext
+        val nodeId = messageEvent.sourceNodeId
+        val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+
+        if (isDuplicateNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), transcript.noteId)) {
+            Log.i(TAG, "Ignoring duplicate standalone watch transcript ${transcript.noteId}")
+            WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
+            return
+        }
+
+        val entry = TranscriptionHistory.add(
+            context = appContext,
+            rawText = transcript.rawText,
+            polishedText = null,
+            durationSeconds = transcript.durationSeconds,
+            timestampMillis = transcript.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            routeLabel = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
+            routeSampleRate = WearProtocol.CAPTURE_SAMPLE_RATE,
+            avgLogprob = transcript.avgLogprob,
+            maxNoSpeechProb = transcript.maxNoSpeechProb,
+            maxCompressionRatio = transcript.maxCompressionRatio,
+            audioPath = null,
+            model = transcript.model.ifBlank { null }
+        ) ?: run {
+            WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
+            return
+        }
+        TranscriptionHistory.flush()
+
+        val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), transcript.noteId)
+        prefs.edit().putString(PREF_RECENT_WATCH_IDS, updatedIds).apply()
+
+        WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
+        WearConfigSync.sync(appContext)
+        Log.i(TAG, "Synced standalone watch note ${transcript.noteId} into History (${entry.id})")
+
+        val phoneBusy = RecordingService.liveState != RecordingService.LIVE_IDLE || RecordingService.uploadInFlight
+        val uiVisible = prefs.getBoolean(RecordingService.PREF_UI_VISIBLE, false)
+
+        if (!phoneBusy) {
+            prefs.edit()
+                .putString(RecordingService.PREF_PENDING_RESULT_ID, entry.id)
+                .putBoolean(RecordingService.PREF_PENDING_RESULT_RAW_ONLY, true)
+                .apply()
+        }
+
+        if (uiVisible && !phoneBusy) {
+            val broadcast = Intent(RecordingService.BROADCAST_STATE).apply {
+                setPackage(appContext.packageName)
+                putExtra(RecordingService.EXTRA_STATE, RecordingService.STATE_SUCCESS)
+                putExtra(RecordingService.EXTRA_TEXT, transcript.rawText)
+                putExtra(RecordingService.EXTRA_DURATION, transcript.durationSeconds)
+                putExtra(RecordingService.EXTRA_ENTRY_ID, entry.id)
+                putExtra(RecordingService.EXTRA_SKIP_AUTO_POLISH, true)
+            }
+            appContext.sendBroadcast(broadcast)
+        } else {
+            RecordingService.showResultReadyNotification(appContext, transcript.rawText, entry.id)
+        }
+    }
+
     override fun onChannelOpened(channel: ChannelClient.Channel) {
         val meta = WearProtocol.parseAudioChannelPath(channel.path) ?: return
         val appContext = applicationContext
@@ -58,6 +127,9 @@ class WearAudioListenerService : WearableListenerService() {
         }
 
         try {
+            // Keep watch config fresh whenever watch and phone communicate.
+            WearConfigSync.sync(appContext)
+
             val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
             if (isDuplicateNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), meta.noteId)) {
                 Log.i(TAG, "Ignoring duplicate watch note ${meta.noteId}")

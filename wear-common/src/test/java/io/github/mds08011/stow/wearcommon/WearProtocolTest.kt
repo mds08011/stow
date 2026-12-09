@@ -66,4 +66,31 @@ class WearProtocolTest {
         val snippet = WearProtocol.previewSnippet("a".repeat(120), maxLen = 20)
         assertEquals("a".repeat(20) + "…", snippet)
     }
+
+    @Test
+    fun `completed transcript round-trips with metrics and handles missing metrics`() {
+        val full = WearProtocol.CompletedTranscript(
+            noteId = "w_123",
+            rawText = "Check invert elevation at MH-14",
+            durationSeconds = 18,
+            timestampMillis = 1_700_000_000_000L,
+            model = GroqWhisperClient.MODEL_TURBO,
+            avgLogprob = -0.25,
+            maxNoSpeechProb = 0.12,
+            maxCompressionRatio = 1.4
+        )
+        assertEquals(full, WearProtocol.decodeTranscript(WearProtocol.encodeTranscript(full)))
+
+        val minimal = WearProtocol.CompletedTranscript(
+            noteId = "w_124",
+            rawText = "Quick note",
+            durationSeconds = 4,
+            timestampMillis = 1_700_000_001_000L,
+            model = GroqWhisperClient.MODEL_LARGE
+        )
+        assertEquals(minimal, WearProtocol.decodeTranscript(WearProtocol.encodeTranscript(minimal)))
+
+        assertNull(WearProtocol.decodeTranscript("""{"id":null,"rawText":"hi"}""".toByteArray()))
+        assertNull(WearProtocol.decodeTranscript("""{"id":"w_1","rawText":null}""".toByteArray()))
+    }
 }
