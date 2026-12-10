@@ -50,9 +50,9 @@ Delete the `.b64` file afterwards; it is as sensitive as the keystore itself.
 
 ## Step 4 — Release as usual
 
-First bump `versionName` and `versionCode` in `app/build.gradle.kts` and commit. Then Actions → **Build and Release APK** → *Run workflow*. There is no version box: the tag is `v<versionName>`, and the run stops before building if that tag already exists. The run summary shows the tag and the last one.
+First bump `versionName` and `versionCode` together in both `app/build.gradle.kts` and `wear/build.gradle.kts` and commit. Then Actions → **Build and Release APK** → *Run workflow*. There is no version box: the tag is `v<versionName>`, and the run stops before building if the two modules disagree or that tag already exists. The run summary shows the tag and the last one.
 
-The workflow decodes the keystore into the runner's temp directory, builds `assembleRelease`, runs `apksigner verify --print-certs` so a mis-signed APK fails the build rather than reaching users, publishes the Release, and deletes the keystore from the runner. If `STOW_KEYSTORE_BASE64` is missing the workflow fails immediately with a pointer back here, rather than silently shipping an unsignable build.
+The workflow decodes the keystore into the runner's temp directory, builds `assembleRelease` for both `:app` and `:wear`, runs `apksigner verify --print-certs` on both APKs so a mis-signed APK fails the build rather than reaching users, publishes both APKs to the Release, and deletes the keystore from the runner. If `STOW_KEYSTORE_BASE64` is missing the workflow fails immediately with a pointer back here, rather than silently shipping an unsignable build.
 
 ## The signing identity
 

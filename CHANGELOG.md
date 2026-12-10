@@ -4,6 +4,22 @@ All notable changes to Stow. Format loosely follows [Keep a Changelog](https://k
 
 Versions before 2.5 are reconstructed from git history and are less detailed.
 
+## [2.9.0] — 2026-12-09
+
+Adds the Wear OS companion app (`stow-wear-v2.9.0.apk`) alongside the phone app, with Bluetooth handoff when your phone is nearby, standalone LTE/Wi-Fi transcription when it is not, and a one-tap **Copy** action on the phone's "Transcription ready" notification. The build, release lint, and 155 unit tests pass; device checks on phone and watch are listed in [docs/roadmap.md](docs/roadmap.md).
+
+### Added
+- **Wear OS companion app (`:wear` and `:wear-common`).** Shares `applicationId` (`io.github.mds08011.stow`) and the release signing keystore with the phone app so Wear OS Data Layer pairs automatically. Includes a circular recording screen, foreground recording service with Wear Ongoing Activity, a Wear OS Tile, and a watch-face Complication that start recording in one tap.
+- **Bluetooth handoff to Phone Stow.** When the paired phone is nearby, the watch records 16 kHz mono AAC (32 kbps) locally, keeps an offline retry queue with ACK-gated deletion, and streams audio over Wearable `ChannelClient` to Phone Stow. Phone Stow transcribes raw-only (skipping auto-polish for watch audio), saves the note to History as `Watch mic`, fires the "Transcription ready" notification, and sends status and a transcript snippet back to the watch.
+- **Standalone LTE/Wi-Fi watch transcription.** When no nearby Bluetooth phone node is present, the watch transcribes directly through Groq (`whisper-large-v3-turbo` with `whisper-large-v3` 429 fallback and transient retry) using the API key and Jargon Dictionary synced automatically from Phone Stow over Wearable `DataClient`. Completed standalone transcripts are queued on the watch and synced back to Phone Stow History (`Watch mic (LTE/Wi-Fi)`) with their original timestamp once Cloud Sync or Bluetooth reconnects.
+- **Watch haptics, double-pinch focus, and full transcript view.** Tactile haptics confirm recording start, stop, and completion; the record button takes default focus for Wear OS double-pinch activation; tapping a finished snippet opens a scrollable full-transcript dialog.
+- **One-tap Copy action on the phone notification.** Phone Stow's "Transcription ready" notification now has a **Copy** button backed by a translucent `QuickCopyActivity`, copying the specific note by entry ID without pulling you out of the app you are already using.
+- **Dual-APK release pipeline and side-by-side debug builds.** `.github/workflows/release.yml` signs, verifies, and publishes both `stow-app-v*.apk` and `stow-wear-v*.apk` after checking that both modules share the same version. Phone Stow's in-app updater filters out watch APKs (`selectPhoneApkUrl`). Debug builds append `.debug` (`Stow Debug`) on both modules so test installs never touch a signed release install or its History.
+
+### Not in this release
+- **Watch dictations stay raw.** Auto-polish is skipped for watch-originated audio; polish from Phone Stow History if needed.
+- **No direct watch-to-server targets yet.** Watch notes go to Phone Stow (via Bluetooth or standalone Groq + History sync-back).
+
 ## [2.8.9] — 2026-12-04
 
 Notes recorded with no signal used to wait for a tap on **Retry**. Now they go out when signal comes back, as long as Stow is on screen. The build passes and the unit tests pass. The device checks are listed in [docs/roadmap.md](docs/roadmap.md).

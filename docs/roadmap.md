@@ -60,6 +60,11 @@ None of this is verifiable in CI. A general "record, transcribe, read the result
 | Jargon terms come through on a Large note | v2.8.8: same prompt on both models | ⬜ |
 | Airplane mode, record a note, keep Stow on its result screen, turn airplane mode off | v2.8.9: the note goes out within seconds, a toast says it's in History, and the screen and clipboard are unchanged | ⬜ |
 | Same, with Stow closed, then open it | v2.8.9: opening sends it | ⬜ |
+| Launch watch recording from Tile and Complication | v2.9.0: foreground mic service starts cleanly with Wear Ongoing Activity and haptics | ⬜ |
+| Double-pinch on watch main screen | v2.9.0: `btnRecord` default focus starts and stops recording | ⬜ |
+| Watch BT handoff -> phone notification **Copy** action from another app | v2.9.0: raw transcript lands in History as `Watch mic`, copies by entry ID without pulling focus from the active app, and status snippet returns to watch | ⬜ |
+| Save/edit API key and Jargon in Phone Stow -> watch receives config | v2.9.0: `WearConfigSync` pushes key and Jargon to watch automatically | ⬜ |
+| Disconnect phone / BT off -> dictate on watch over LTE -> reconnect | v2.9.0: watch transcribes directly via Groq, opens full transcript on tap, and syncs back to Phone Stow History (`Watch mic (LTE/Wi-Fi)`) with original timestamp | ⬜ |
 | Launcher icon against other home-screen icons | Geometry is correct; visual weight is a judgement call | ⬜ |
 
 ### 3. Tune the quality thresholds against real recordings
@@ -111,6 +116,6 @@ Before cutting a release:
 
 1. Build check green (`assembleDebug`, `assembleRelease`, unit tests).
 2. Signing secrets configured — see [release-signing.md](release-signing.md).
-3. Version bumped in `app/build.gradle.kts` and the README.
+3. Version bumped together in `app/build.gradle.kts`, `wear/build.gradle.kts`, and the README.
 4. `CHANGELOG.md` updated.
 5. Device-tested: background during upload, pause/resume duration, upload retry.

@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.mds08011.stow"
         minSdk = 30
         targetSdk = 34
-        versionCode = 26
-        versionName = "2.8.9"
+        versionCode = 27
+        versionName = "2.9.0"
     }
 
     signingConfigs {

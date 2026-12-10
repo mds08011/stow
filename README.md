@@ -4,12 +4,13 @@ A lightweight, highly accurate Android dictation app built for speed, privacy, a
 
 Unlike heavy offline apps that drain battery and overheat your phone by running massive AI models locally, **Stow** acts as a lightning-fast API wrapper. It records your audio and offloads the heavy lifting to the [Groq API](https://groq.com/), utilizing the `whisper-large-v3-turbo` model for near-instant, desktop-grade transcriptions directly on your mobile device, and `whisper-large-v3` when turbo is at its limit.
 
-**Current version: 2.8.9**
+**Current version: 2.9.0**
 
 ## Features
 * **Massive AI Models, Zero Hardware Tax:** Uses Whisper Large-v3-Turbo without competing with Android's system processes for memory.
 * **Background Recording (Foreground Service):** Safely minimize the app, turn off your screen, or use other apps like Google Maps while Stow continues to record completely uninterrupted in the background. Stop recording directly from the persistent notification.
-* **Nothing Is Lost If You Walk Away:** The transcription is saved to history the moment it arrives, even if Stow is not on screen. Lock your phone or switch apps while the upload finishes and you get a **Transcription ready** notification; tapping it (or just reopening Stow) restores the result screen with the text copied to your clipboard.
+* **Nothing Is Lost If You Walk Away:** The transcription is saved to history the moment it arrives, even if Stow is not on screen. Lock your phone or switch apps while the upload finishes and you get a **Transcription ready** notification with a one-tap **Copy** action that copies the note without pulling you out of your current app; tapping the notification itself (or reopening Stow) opens the result screen with the text copied.
+* **Wear OS Companion (Bluetooth + Standalone LTE/Wi-Fi):** Launch recording from a circular watch screen, Wear OS Tile, or watch-face Complication (with haptics and double-pinch focus on the record button). When your phone is nearby, audio streams over Bluetooth to Phone Stow for raw transcription (`Watch mic`) with ACK-gated offline queuing. When your phone is out of range, the watch transcribes directly via Groq over LTE/Wi-Fi using the API key and Jargon Dictionary synced from Phone Stow, shows the full transcript on your wrist, and syncs the note back to Phone Stow History (`Watch mic (LTE/Wi-Fi)`) on reconnect.
 * **No Artificial Limits:** Record as long as you need without hardcoded 30-second cutoffs. Audio is captured at 16 kHz mono (what Whisper uses anyway), so an hour of dictation is roughly 14 MB — well inside Groq's upload limit and quick to send on patchy site data.
 * **Pause & Resume:** Interrupted mid-note? Pause from the notification or the main screen and pick up where you left off. Paused time is excluded from the note's duration and your daily usage.
 * **Automatic Model Fallback:** Groq's Free tier limits each Whisper model to 30 minutes of audio an hour and 2 hours a day, from 2026-12-14. A note normally goes to `whisper-large-v3-turbo`. If Stow's own count says that note would take turbo past either limit, it goes to `whisper-large-v3` instead, with no prompt, and the other way round when large is the one that's out. If Groq refuses the model with a rate-limit error anyway, Stow sends the same recording to the other model once before keeping it for **Retry**, and avoids the refused model until Groq's wait runs out. Both models get the same Jargon Dictionary prompt. The result screen, History and exports say which model transcribed each note. **Re-transcribe** never switches: the model you pick there is the one used.
@@ -33,7 +34,7 @@ Unlike heavy offline apps that drain battery and overheat your phone by running 
   Pick the preset from the compact selector next to **Polish**; the choice is remembered and is what auto-polish uses. With auto-polish on there is **no confirmation step** — you land straight on the editable result with the polished text already copied, and a **Show raw / Show polished** toggle in the result header if you want the other version. Add your own presets, edit any prompt, rename, and delete custom ones under **Settings → Polish presets…**. The built-in can be reset to its shipped text but never deleted.
 * **Battery Friendly:** Your phone simply records audio and waits; all processing happens in the cloud.
 * **Your Own API Key:** Keys are never hardcoded. You manage your key inside the app, stored in app-private `SharedPreferences` on your device. It is not encrypted at rest, and it never leaves the phone except in calls to Groq.
-* **Dynamic Version Display:** Always know exactly which build you are running with a clean, dynamically generated version label (shows **v2.8.9** for this release).
+* **Dynamic Version Display:** Always know exactly which build you are running with a clean, dynamically generated version label (shows **v2.9.0** for this release).
 * **Editable Jargon Dictionary:** Save custom vocabulary to ensure highly accurate transcriptions for industry-specific terms. Accessed via its own dedicated button on the main screen.
 * **Full Local History:** Structured on-device history for each note (timestamp, duration when available, the Whisper model that transcribed it, raw text, and polished text when polished). Browse a clean list with date/time and preview, **search by keyword**, open a detail view to copy, share, re-polish, edit/save, delete, or export a single note. Export the entire history as plain text via the system share sheet. Storage is local only (JSON under app Documents; legacy plain-text logs are migrated automatically).
 * **Material Design Icon:** Minimal adaptive vector launcher icon, correctly centred inside the circular mask, with a monochrome layer for Android 13+ themed icons.
@@ -68,7 +69,7 @@ _Captures pending — see [screenshots/README.md](screenshots/README.md) for the
 ### Download the APK (recommended for most users)
 
 1. Open the [Stow Releases](https://github.com/mds08011/stow/releases) page on GitHub.
-2. Download the latest `.apk` asset (for example, `stow-app-v2.8.apk`).
+2. Download the latest phone `.apk` asset (`stow-app-v2.9.0.apk`). If you also use a Wear OS watch, download `stow-wear-v2.9.0.apk` and sideload it to the watch over ADB (`adb install -r stow-wear-v2.9.0.apk`).
 3. On your Android device, open the downloaded file (from Chrome Downloads, Files, or your email client).
 4. If prompted, allow installation from that source:
    * **Android 8+:** Tap **Settings** when asked to allow installs from this app, enable **Allow from this source**, then return and install.
@@ -153,10 +154,9 @@ You can trigger a new release directly from the GitHub web interface:
 1. Go to the GitHub repository in a web browser.
 2. Click the 'Actions' tab.
 3. Click 'Build and Release APK' on the left sidebar.
-4. Click the 'Run workflow' dropdown button on the right side.
-5. Enter the desired version number (e.g., v2.8) and click the green 'Run workflow' button.
+4. Click the 'Run workflow' dropdown button on the right side and click the green 'Run workflow' button.
 
-Once triggered, the automated pipeline will build a **signed** release APK, verify the signature, rename the artifact dynamically (e.g., stow-app-v2.8.apk), and attach it to a new GitHub Release page for easy downloading.
+There is no version input box: the workflow reads `versionName` and `versionCode` from `app/build.gradle.kts`, verifies `wear/build.gradle.kts` matches, builds **signed** phone and watch release APKs, verifies both signatures, renames them dynamically (e.g., `stow-app-v2.9.0.apk` and `stow-wear-v2.9.0.apk`), and attaches both to a new GitHub Release page.
 
 Releasing requires four repository secrets holding the signing keystore. This is a one-time setup — see [docs/release-signing.md](docs/release-signing.md). Without them the workflow fails immediately rather than publishing an APK that cannot be upgraded in place.
 
