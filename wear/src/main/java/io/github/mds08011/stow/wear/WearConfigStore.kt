@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.Wearable
+import io.github.mds08011.stow.wearcommon.VikunjaTaskClient
 import io.github.mds08011.stow.wearcommon.WearProtocol
 
 /**
@@ -20,6 +21,9 @@ object WearConfigStore {
     private const val PREF_API_KEY = "synced_api_key"
     private const val PREF_JARGON = "synced_jargon"
     private const val PREF_UPDATED_AT = "synced_updated_at"
+    private const val PREF_VIKUNJA_URL = "synced_vikunja_url"
+    private const val PREF_VIKUNJA_TOKEN = "synced_vikunja_token"
+    private const val PREF_VIKUNJA_PROJECT_ID = "synced_vikunja_project_id"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -35,7 +39,27 @@ object WearConfigStore {
     fun hasApiKey(context: Context): Boolean = getApiKey(context).isNotBlank()
 
     @Synchronized
-    fun save(context: Context, apiKey: String, jargon: String, updatedAtMillis: Long = 0L) {
+    fun getVikunjaConfig(context: Context): VikunjaTaskClient.Config? {
+        val p = prefs(context)
+        val url = p.getString(PREF_VIKUNJA_URL, "").orEmpty().trim()
+        val token = p.getString(PREF_VIKUNJA_TOKEN, "").orEmpty().trim()
+        val projectId = p.getInt(PREF_VIKUNJA_PROJECT_ID, 0)
+        val cfg = VikunjaTaskClient.Config(url, token, projectId)
+        return if (cfg.isValid) cfg else null
+    }
+
+    fun hasVikunjaConfig(context: Context): Boolean = getVikunjaConfig(context) != null
+
+    @Synchronized
+    fun save(
+        context: Context,
+        apiKey: String,
+        jargon: String,
+        updatedAtMillis: Long = 0L,
+        vikunjaUrl: String = "",
+        vikunjaToken: String = "",
+        vikunjaProjectId: Int = 0
+    ) {
         val p = prefs(context)
         val currentUpdated = p.getLong(PREF_UPDATED_AT, 0L)
         if (updatedAtMillis > 0L && updatedAtMillis < currentUpdated) {
@@ -45,6 +69,9 @@ object WearConfigStore {
         p.edit()
             .putString(PREF_API_KEY, apiKey.trim())
             .putString(PREF_JARGON, jargon.trim())
+            .putString(PREF_VIKUNJA_URL, vikunjaUrl.trim())
+            .putString(PREF_VIKUNJA_TOKEN, vikunjaToken.trim())
+            .putInt(PREF_VIKUNJA_PROJECT_ID, vikunjaProjectId.coerceAtLeast(0))
             .putLong(PREF_UPDATED_AT, nextUpdated)
             .apply()
     }
@@ -65,8 +92,20 @@ object WearConfigStore {
                                 val key = dataMap.getString(WearProtocol.CONFIG_KEY_API_KEY, "").orEmpty()
                                 val jargon = dataMap.getString(WearProtocol.CONFIG_KEY_JARGON, "").orEmpty()
                                 val updatedAt = dataMap.getLong(WearProtocol.CONFIG_KEY_UPDATED_AT, 0L)
-                                save(appContext, key, jargon, updatedAt)
-                                Log.i(TAG, "Pulled synced config from Data Layer (hasKey=${key.isNotBlank()})")
+                                val vikunjaUrl = dataMap.getString(WearProtocol.CONFIG_KEY_VIKUNJA_URL, "").orEmpty()
+                                val vikunjaToken = dataMap.getString(WearProtocol.CONFIG_KEY_VIKUNJA_TOKEN, "").orEmpty()
+                                val vikunjaProjectId = dataMap.getInt(WearProtocol.CONFIG_KEY_VIKUNJA_PROJECT_ID, 0)
+                                save(
+                                    appContext,
+                                    key,
+                                    jargon,
+                                    updatedAt,
+                                    vikunjaUrl,
+                                    vikunjaToken,
+                                    vikunjaProjectId
+                                )
+                                WearRecordingService.broadcastUpdate(appContext)
+                                Log.i(TAG, "Pulled synced config from Data Layer (hasKey=${key.isNotBlank()}, hasVikunja=${vikunjaUrl.isNotBlank()})")
                             }
                         }
                     } finally {

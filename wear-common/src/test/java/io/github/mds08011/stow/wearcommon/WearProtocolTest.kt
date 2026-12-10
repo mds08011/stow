@@ -93,4 +93,53 @@ class WearProtocolTest {
         assertNull(WearProtocol.decodeTranscript("""{"id":null,"rawText":"hi"}""".toByteArray()))
         assertNull(WearProtocol.decodeTranscript("""{"id":"w_1","rawText":null}""".toByteArray()))
     }
+
+    @Test
+    fun `channel path and transcript round-trip task target`() {
+        val taskPath = WearProtocol.buildAudioChannelPath("w_task_1", 15, WearProtocol.TARGET_TASK)
+        assertEquals("/stow/v1/audio/w_task_1/15/task", taskPath)
+        assertEquals(
+            WearProtocol.AudioChannelMeta("w_task_1", 15, WearProtocol.TARGET_TASK),
+            WearProtocol.parseAudioChannelPath(taskPath)
+        )
+
+        val taskTranscript = WearProtocol.CompletedTranscript(
+            noteId = "w_task_2",
+            rawText = "Send pump submittal",
+            durationSeconds = 9,
+            timestampMillis = 1_700_000_002_000L,
+            model = GroqWhisperClient.MODEL_TURBO,
+            target = WearProtocol.TARGET_TASK,
+            taskCreatedOnWatch = true
+        )
+        assertEquals(
+            taskTranscript,
+            WearProtocol.decodeTranscript(WearProtocol.encodeTranscript(taskTranscript))
+        )
+    }
+
+    @Test
+    fun `5-segment audio path carries byte count and capture time and deletion allowlist rejects errors`() {
+        val fullPath = WearProtocol.buildAudioChannelPath(
+            noteId = "w_full_1",
+            durationSeconds = 33,
+            target = WearProtocol.TARGET_TASK,
+            expectedBytes = 128_512L,
+            recordedAtMillis = 1_700_000_999_000L
+        )
+        assertEquals("/stow/v1/audio/w_full_1/33/task/128512/1700000999000", fullPath)
+        assertEquals(
+            WearProtocol.AudioChannelMeta("w_full_1", 33, WearProtocol.TARGET_TASK, 128_512L, 1_700_000_999_000L),
+            WearProtocol.parseAudioChannelPath(fullPath)
+        )
+        assertEquals("w_big_1", WearProtocol.parseTranscriptChannelPath(WearProtocol.buildTranscriptChannelPath("w_big_1")))
+        assertNull(WearProtocol.parseTranscriptChannelPath("/stow/v1/transcript-stream/"))
+
+        assertTrue(WearProtocol.isWatchAudioDeletionAllowed(WearProtocol.STATUS_RECEIVED))
+        assertTrue(WearProtocol.isWatchAudioDeletionAllowed(WearProtocol.STATUS_QUEUED))
+        assertTrue(WearProtocol.isWatchAudioDeletionAllowed(WearProtocol.STATUS_DONE))
+        org.junit.Assert.assertFalse(WearProtocol.isWatchAudioDeletionAllowed(WearProtocol.STATUS_ERROR))
+        org.junit.Assert.assertFalse(WearProtocol.isWatchAudioDeletionAllowed("unknown_future_state"))
+        org.junit.Assert.assertFalse(WearProtocol.isWatchAudioDeletionAllowed(null))
+    }
 }

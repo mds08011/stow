@@ -432,6 +432,8 @@ class MainActivity : AppCompatActivity() {
         // to the front sends what is waiting.
         watchNetwork()
         WearConfigSync.sync(this)
+        WristBridgeService.syncState(this)
+        WebhookDropClient.flushAsync(this)
     }
 
     /**
@@ -2174,6 +2176,13 @@ class MainActivity : AppCompatActivity() {
         }
         layout.addView(presetsButton)
 
+        val bridgeButton = Button(this).apply {
+            text = "Webhook & Wrist Bridge…"
+            setPadding(0, 16, 0, 0)
+            setOnClickListener { BridgeSettingsDialog.show(this@MainActivity) }
+        }
+        layout.addView(bridgeButton)
+
         val polishModelLabel = TextView(this).apply {
             text = "Polish model"
             setPadding(0, 24, 0, 0)
@@ -2539,7 +2548,7 @@ class MainActivity : AppCompatActivity() {
                 val url = if (asset.isNull("browser_download_url")) "" else asset.optString("browser_download_url", "")
                 if (url.isBlank()) continue
                 if (name.startsWith("stow-app-")) return url
-                if (!name.startsWith("stow-wear-") && fallback.isEmpty()) {
+                if (!name.startsWith("stow-wear-") && !name.startsWith("stow-watchface-") && fallback.isEmpty()) {
                     fallback = url
                 }
             }

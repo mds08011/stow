@@ -24,23 +24,25 @@ jobs:
           CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts)
           WEAR_NAME=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' wear/build.gradle.kts)
           WEAR_CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' wear/build.gradle.kts)
-          if [ -z "$NAME" ] || [ -z "$CODE" ] || [ -z "$WEAR_NAME" ] || [ -z "$WEAR_CODE" ]; then
-            echo "::error::Could not read versionName/versionCode from app/build.gradle.kts or wear/build.gradle.kts."
+          WF_NAME=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' watchface/build.gradle.kts)
+          WF_CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' watchface/build.gradle.kts)
+          if [ -z "$NAME" ] || [ -z "$CODE" ] || [ -z "$WEAR_NAME" ] || [ -z "$WEAR_CODE" ] || [ -z "$WF_NAME" ] || [ -z "$WF_CODE" ]; then
+            echo "::error::Could not read versionName/versionCode from app, wear, or watchface build.gradle.kts."
             exit 1
           fi
-          if [ "$NAME" != "$WEAR_NAME" ] || [ "$CODE" != "$WEAR_CODE" ]; then
-            echo "::error::Version mismatch: app ($NAME / $CODE) != wear ($WEAR_NAME / $WEAR_CODE). Bump both build.gradle.kts files together."
+          if [ "$NAME" != "$WEAR_NAME" ] || [ "$CODE" != "$WEAR_CODE" ] || [ "$NAME" != "$WF_NAME" ] || [ "$CODE" != "$WF_CODE" ]; then
+            echo "::error::Version mismatch: app ($NAME/$CODE), wear ($WEAR_NAME/$WEAR_CODE), watchface ($WF_NAME/$WF_CODE). Bump all three together."
             exit 1
           fi
           TAG="v$NAME"
           LAST=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1)
-          echo "build.gradle.kts (app + wear): versionName $NAME, versionCode $CODE -> tag $TAG (last tag: ${LAST:-none})"
+          echo "build.gradle.kts (app + wear + watchface): versionName $NAME, versionCode $CODE -> tag $TAG (last tag: ${LAST:-none})"
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
-            echo "::error::Tag $TAG already exists (last tag: ${LAST:-none}). Bump versionName and versionCode in app/build.gradle.kts and wear/build.gradle.kts, commit, then run again."
+            echo "::error::Tag $TAG already exists (last tag: ${LAST:-none}). Bump versionName and versionCode in app, wear, and watchface build.gradle.kts, commit, then run again."
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "### Releasing $TAG (versionCode $CODE, app + wear). Last tag was ${LAST:-none}." >> "$GITHUB_STEP_SUMMARY"
+          echo "### Releasing $TAG (versionCode $CODE, app + wear + watchface). Last tag was ${LAST:-none}." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -73,11 +75,19 @@ jobs:
 
       - name: Verify the APKs are signed
         run: |
+          EXPECTED_SHA256="2d28da3d41bc1507e7cf60b9ae2deddc41ea70e03792cc94bc730a4d77c812ed"
           APP_APK=app/build/outputs/apk/release/app-release.apk
           WEAR_APK=wear/build/outputs/apk/release/wear-release.apk
+          WF_APK=watchface/build/outputs/apk/release/watchface-release.apk
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APP_APK"
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$WEAR_APK"
+          for APK in "$APP_APK" "$WEAR_APK" "$WF_APK"; do
+            OUT=$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK")
+            echo "$OUT"
+            if ! echo "$OUT" | grep -qi "$EXPECTED_SHA256"; then
+              echo "::error::Unexpected signing certificate SHA-256 on $APK (expected $EXPECTED_SHA256)."
+              exit 1
+            fi
+          done
 
       - name: Rename APKs with Version Tag
         run: |
@@ -85,6 +95,8 @@ jobs:
              "app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk"
           mv wear/build/outputs/apk/release/wear-release.apk \
              "wear/build/outputs/apk/release/stow-wear-${{ steps.ver.outputs.tag }}.apk"
+          mv watchface/build/outputs/apk/release/watchface-release.apk \
+             "watchface/build/outputs/apk/release/stow-watchface-${{ steps.ver.outputs.tag }}.apk"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -94,6 +106,7 @@ jobs:
           files: |
             app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk
             wear/build/outputs/apk/release/stow-wear-${{ steps.ver.outputs.tag }}.apk
+            watchface/build/outputs/apk/release/stow-watchface-${{ steps.ver.outputs.tag }}.apk
 
       - name: Remove keystore from runner
         if: always()

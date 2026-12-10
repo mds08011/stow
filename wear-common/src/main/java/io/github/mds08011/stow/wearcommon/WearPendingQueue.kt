@@ -15,7 +15,8 @@ object WearPendingQueue {
         val noteId: String,
         val path: String,
         val durationSeconds: Int,
-        val recordedAtMillis: Long
+        val recordedAtMillis: Long,
+        val target: String = WearProtocol.TARGET_NOTE
     )
 
     fun parse(json: String?): List<Item> {
@@ -33,7 +34,8 @@ object WearPendingQueue {
                         noteId = noteId,
                         path = path,
                         durationSeconds = obj.optInt("duration", 0).coerceAtLeast(0),
-                        recordedAtMillis = obj.optLong("recordedAt", 0L)
+                        recordedAtMillis = obj.optLong("recordedAt", 0L),
+                        target = WearProtocol.sanitizeTarget(WearProtocol.stringOrEmpty(obj, "target"))
                     )
                 }
             }
@@ -51,6 +53,7 @@ object WearPendingQueue {
                     .put("path", item.path)
                     .put("duration", item.durationSeconds)
                     .put("recordedAt", item.recordedAtMillis)
+                    .put("target", WearProtocol.sanitizeTarget(item.target))
             )
         }
         return array.toString()

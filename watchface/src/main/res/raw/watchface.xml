@@ -1,0 +1,708 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WatchFace width="450" height="450" clipShape="CIRCLE">
+    <UserConfigurations>
+        <ColorConfiguration id="themeColor" displayName="config_theme_color" defaultValue="amber">
+            <ColorOption id="amber" displayName="color_amber" colors="#ffff9f0a #ff211504" />
+            <ColorOption id="cyan" displayName="color_cyan" colors="#ff32d2ff #ff061d24" />
+            <ColorOption id="green" displayName="color_green" colors="#ff30d158 #ff06210e" />
+            <ColorOption id="white" displayName="color_white" colors="#ffffffff #ff1a1a1a" />
+        </ColorConfiguration>
+
+        <ListConfiguration id="clockFormat" displayName="config_clock_format" defaultValue="24h">
+            <ListOption id="24h" displayName="clock_24h" />
+            <ListOption id="12h" displayName="clock_12h" />
+        </ListConfiguration>
+
+        <BooleanConfiguration id="showSeconds" displayName="config_show_seconds" defaultValue="TRUE" />
+    </UserConfigurations>
+
+    <Scene backgroundColor="#ff000000">
+        <!-- Top perimeter watch battery track (hidden in ambient AoD) -->
+        <PartDraw x="0" y="0" width="450" height="450">
+            <Variant mode="AMBIENT" target="alpha" value="0" />
+            <Arc centerX="225" centerY="225" width="416" height="416"
+                startAngle="-55" endAngle="55" direction="CLOCKWISE">
+                <Stroke color="#ff262626" thickness="10" cap="ROUND" />
+            </Arc>
+        </PartDraw>
+
+        <!-- Live watch battery arc gauge with <=15% red and <=25% amber alerts -->
+        <Condition>
+            <Expressions>
+                <Expression name="bat_critical"><![CDATA[[BATTERY_PERCENT] <= 15]]></Expression>
+                <Expression name="bat_low"><![CDATA[[BATTERY_PERCENT] <= 25]]></Expression>
+            </Expressions>
+            <Compare expression="bat_critical">
+                <PartDraw x="0" y="0" width="450" height="450">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Arc centerX="225" centerY="225" width="416" height="416"
+                        startAngle="-55" endAngle="55" direction="CLOCKWISE">
+                        <Transform target="endAngle" value="-55 + ([BATTERY_PERCENT] * 1.1)" />
+                        <Stroke color="#ffff3b30" thickness="10" cap="ROUND" />
+                    </Arc>
+                </PartDraw>
+            </Compare>
+            <Compare expression="bat_low">
+                <PartDraw x="0" y="0" width="450" height="450">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Arc centerX="225" centerY="225" width="416" height="416"
+                        startAngle="-55" endAngle="55" direction="CLOCKWISE">
+                        <Transform target="endAngle" value="-55 + ([BATTERY_PERCENT] * 1.1)" />
+                        <Stroke color="#ffff9f0a" thickness="10" cap="ROUND" />
+                    </Arc>
+                </PartDraw>
+            </Compare>
+            <Default>
+                <PartDraw x="0" y="0" width="450" height="450">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Arc centerX="225" centerY="225" width="416" height="416"
+                        startAngle="-55" endAngle="55" direction="CLOCKWISE">
+                        <Transform target="endAngle" value="-55 + ([BATTERY_PERCENT] * 1.1)" />
+                        <Stroke color="[CONFIGURATION.themeColor.0]" thickness="10" cap="ROUND" />
+                    </Arc>
+                </PartDraw>
+            </Default>
+        </Condition>
+
+        <!-- Prominent numeric watch battery readout -->
+        <Condition>
+            <Expressions>
+                <Expression name="bat_text_critical"><![CDATA[[BATTERY_PERCENT] <= 15]]></Expression>
+                <Expression name="bat_text_low"><![CDATA[[BATTERY_PERCENT] <= 25]]></Expression>
+            </Expressions>
+            <Compare expression="bat_text_critical">
+                <PartText x="135" y="34" width="180" height="32">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER">
+                        <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" color="#ffff3b30">
+                            <Template>BAT %d%%<Parameter expression="[BATTERY_PERCENT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Compare>
+            <Compare expression="bat_text_low">
+                <PartText x="135" y="34" width="180" height="32">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER">
+                        <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" color="#ffff9f0a">
+                            <Template>BAT %d%%<Parameter expression="[BATTERY_PERCENT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Compare>
+            <Default>
+                <PartText x="135" y="34" width="180" height="32">
+                    <Variant mode="AMBIENT" target="alpha" value="180" />
+                    <Text align="CENTER">
+                        <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" color="[CONFIGURATION.themeColor.0]">
+                            <Template>BAT %d%%<Parameter expression="[BATTERY_PERCENT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Default>
+        </Condition>
+
+        <!-- Date line: WED DEC 09 -->
+        <PartText x="85" y="72" width="280" height="30">
+            <Variant mode="AMBIENT" target="alpha" value="175" />
+            <Text align="CENTER">
+                <Font family="SYNC_TO_DEVICE" size="21" weight="SEMI_BOLD" color="#ffb8b8b8">
+                    <Upper>
+                        <Template>%s %s %s<Parameter expression="[DAY_OF_WEEK_S]" /><Parameter expression="[MONTH_S]" /><Parameter expression="[DAY_Z]" /></Template>
+                    </Upper>
+                </Font>
+            </Text>
+        </PartText>
+
+        <!-- Hero digital clock: 24-hour default, 12-hour option; centers cleanly if seconds are hidden -->
+        <BooleanConfiguration id="showSeconds">
+            <BooleanOption id="TRUE">
+                <ListConfiguration id="clockFormat">
+                    <ListOption id="24h">
+                        <DigitalClock x="44" y="108" width="298" height="100">
+                            <Variant mode="AMBIENT" target="alpha" value="165" />
+                            <TimeText x="0" y="0" width="298" height="100" format="HH:mm" hourFormat="24" align="END">
+                                <Font family="SYNC_TO_DEVICE" size="84" weight="BOLD" color="#ffffffff" />
+                            </TimeText>
+                        </DigitalClock>
+                    </ListOption>
+                    <ListOption id="12h">
+                        <DigitalClock x="44" y="108" width="298" height="100">
+                            <Variant mode="AMBIENT" target="alpha" value="165" />
+                            <TimeText x="0" y="0" width="298" height="100" format="h:mm" hourFormat="12" align="END">
+                                <Font family="SYNC_TO_DEVICE" size="84" weight="BOLD" color="#ffffffff" />
+                            </TimeText>
+                        </DigitalClock>
+                    </ListOption>
+                </ListConfiguration>
+                <!-- Active-mode seconds (hidden automatically in ambient AoD) -->
+                <DigitalClock x="348" y="148" width="74" height="48">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <TimeText x="0" y="0" width="74" height="48" format="ss" hourFormat="24" align="START">
+                        <Font family="SYNC_TO_DEVICE" size="34" weight="BOLD" color="[CONFIGURATION.themeColor.0]" />
+                    </TimeText>
+                </DigitalClock>
+            </BooleanOption>
+            <BooleanOption id="FALSE">
+                <ListConfiguration id="clockFormat">
+                    <ListOption id="24h">
+                        <DigitalClock x="45" y="108" width="360" height="100">
+                            <Variant mode="AMBIENT" target="alpha" value="165" />
+                            <TimeText x="0" y="0" width="360" height="100" format="HH:mm" hourFormat="24" align="CENTER">
+                                <Font family="SYNC_TO_DEVICE" size="86" weight="BOLD" color="#ffffffff" />
+                            </TimeText>
+                        </DigitalClock>
+                    </ListOption>
+                    <ListOption id="12h">
+                        <DigitalClock x="45" y="108" width="360" height="100">
+                            <Variant mode="AMBIENT" target="alpha" value="165" />
+                            <TimeText x="0" y="0" width="360" height="100" format="h:mm" hourFormat="12" align="CENTER">
+                                <Font family="SYNC_TO_DEVICE" size="86" weight="BOLD" color="#ffffffff" />
+                            </TimeText>
+                        </DigitalClock>
+                    </ListOption>
+                </ListConfiguration>
+            </BooleanOption>
+        </BooleanConfiguration>
+
+        <!-- Instrument divider rule -->
+        <PartDraw x="54" y="216" width="342" height="2">
+            <Variant mode="AMBIENT" target="alpha" value="0" />
+            <Rectangle x="0" y="0" width="342" height="2">
+                <Fill color="#ff2a2a2a" />
+            </Rectangle>
+        </PartDraw>
+
+        <!-- Slot 1: Left utility (default: Unread notifications) -->
+        <ComplicationSlot x="46" y="230" width="106" height="86"
+            slotId="1" name="slot_left" displayName="slot_left"
+            supportedTypes="SHORT_TEXT RANGED_VALUE MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
+            <BoundingRoundBox x="0" y="0" width="106" height="86" cornerRadius="16" />
+            <DefaultProviderPolicy
+                defaultSystemProvider="UNREAD_NOTIFICATION_COUNT"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="39" y="8" width="28" height="28" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="6" y="38" width="94" height="26">
+                    <Variant mode="AMBIENT" target="alpha" value="170" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="6" y="62" width="94" height="18">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="6" y="14" width="94" height="28">
+                    <Variant mode="AMBIENT" target="alpha" value="170" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="21" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="6" y="42" width="94" height="18">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartDraw x="14" y="68" width="78" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2c2c2c" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 78" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+            </Complication>
+
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="31" y="21" width="44" height="44" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="SMALL_IMAGE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="31" y="21" width="44" height="44">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.SMALL_IMAGE]" />
+                </PartImage>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 2: Center Hero Action — Stow Mic pinned as default (release + debug fallback) -->
+        <ComplicationSlot x="164" y="230" width="122" height="86"
+            slotId="2" name="slot_center_mic" displayName="slot_center_mic"
+            supportedTypes="SHORT_TEXT MONOCHROMATIC_IMAGE SMALL_IMAGE RANGED_VALUE EMPTY">
+            <BoundingRoundBox x="0" y="0" width="122" height="86" cornerRadius="18" />
+            <DefaultProviderPolicy
+                primaryProvider="io.github.mds08011.stow/io.github.mds08011.stow.wear.StowComplicationService"
+                primaryProviderType="SHORT_TEXT"
+                secondaryProvider="io.github.mds08011.stow.debug/io.github.mds08011.stow.wear.StowComplicationService"
+                secondaryProviderType="SHORT_TEXT"
+                defaultSystemProvider="APP_SHORTCUT"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartDraw x="0" y="0" width="122" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Fill color="[CONFIGURATION.themeColor.1]" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Stroke color="[CONFIGURATION.themeColor.0]" thickness="3" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="43" y="10" width="36" height="36" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="8" y="49" width="106" height="26">
+                    <Variant mode="AMBIENT" target="alpha" value="175" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartDraw x="0" y="0" width="122" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Fill color="[CONFIGURATION.themeColor.1]" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Stroke color="[CONFIGURATION.themeColor.0]" thickness="3" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="37" y="19" width="48" height="48" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="SMALL_IMAGE">
+                <PartDraw x="0" y="0" width="122" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Fill color="[CONFIGURATION.themeColor.1]" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Stroke color="[CONFIGURATION.themeColor.0]" thickness="3" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="37" y="19" width="48" height="48">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.SMALL_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="122" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Fill color="[CONFIGURATION.themeColor.1]" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="120" height="84" cornerRadiusX="18" cornerRadiusY="18">
+                        <Stroke color="[CONFIGURATION.themeColor.0]" thickness="3" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="8" y="14" width="106" height="28">
+                    <Variant mode="AMBIENT" target="alpha" value="175" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="21" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="8" y="42" width="106" height="18">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartDraw x="16" y="68" width="90" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="90" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2c2c2c" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="90" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 90" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 3: Right utility (default: Step count) -->
+        <ComplicationSlot x="298" y="230" width="106" height="86"
+            slotId="3" name="slot_right" displayName="slot_right"
+            supportedTypes="SHORT_TEXT RANGED_VALUE MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
+            <BoundingRoundBox x="0" y="0" width="106" height="86" cornerRadius="16" />
+            <DefaultProviderPolicy
+                defaultSystemProvider="STEP_COUNT"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="39" y="8" width="28" height="28" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="6" y="38" width="94" height="26">
+                    <Variant mode="AMBIENT" target="alpha" value="170" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="6" y="62" width="94" height="18">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="6" y="14" width="94" height="28">
+                    <Variant mode="AMBIENT" target="alpha" value="170" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="21" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="6" y="42" width="94" height="18">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartDraw x="14" y="68" width="78" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2c2c2c" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 78" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+            </Complication>
+
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="31" y="21" width="44" height="44" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="SMALL_IMAGE">
+                <PartDraw x="0" y="0" width="106" height="86">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="104" height="84" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="31" y="21" width="44" height="44">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.SMALL_IMAGE]" />
+                </PartImage>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 4: Bottom left (default: Next event) -->
+        <ComplicationSlot x="108" y="328" width="110" height="72"
+            slotId="4" name="slot_bottom_left" displayName="slot_bottom_left"
+            supportedTypes="SHORT_TEXT RANGED_VALUE MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
+            <BoundingRoundBox x="0" y="0" width="110" height="72" cornerRadius="16" />
+            <DefaultProviderPolicy
+                defaultSystemProvider="NEXT_EVENT"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="8" y="14" width="94" height="24">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="8" y="40" width="94" height="20">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="8" y="12" width="94" height="24">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartDraw x="16" y="48" width="78" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2c2c2c" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 78" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+            </Complication>
+
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="35" y="16" width="40" height="40" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="SMALL_IMAGE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="35" y="16" width="40" height="40">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.SMALL_IMAGE]" />
+                </PartImage>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 5: Bottom right (default: Sunrise / Sunset) -->
+        <ComplicationSlot x="232" y="328" width="110" height="72"
+            slotId="5" name="slot_bottom_right" displayName="slot_bottom_right"
+            supportedTypes="SHORT_TEXT RANGED_VALUE MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
+            <BoundingRoundBox x="0" y="0" width="110" height="72" cornerRadius="16" />
+            <DefaultProviderPolicy
+                defaultSystemProvider="SUNRISE_SUNSET"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="8" y="14" width="94" height="24">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartText x="8" y="40" width="94" height="20">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff9e9e9e">
+                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="8" y="12" width="94" height="24">
+                    <Variant mode="AMBIENT" target="alpha" value="165" />
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" color="#ffffffff">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+                <PartDraw x="16" y="48" width="78" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2c2c2c" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="78" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 78" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+            </Complication>
+
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="35" y="16" width="40" height="40" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="150" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+
+            <Complication type="SMALL_IMAGE">
+                <PartDraw x="0" y="0" width="110" height="72">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Fill color="#ff141414" />
+                    </RoundRectangle>
+                    <RoundRectangle x="1" y="1" width="108" height="70" cornerRadiusX="16" cornerRadiusY="16">
+                        <Stroke color="#ff2e2e2e" thickness="2" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartImage x="35" y="16" width="40" height="40">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.SMALL_IMAGE]" />
+                </PartImage>
+            </Complication>
+        </ComplicationSlot>
+    </Scene>
+</WatchFace>

@@ -22,10 +22,15 @@ object WearCompletedTranscriptStore {
         WearCompletedQueue.parse(prefs(context).getString(PREF_COMPLETED_QUEUE, null))
 
     @Synchronized
-    fun enqueue(context: Context, item: WearProtocol.CompletedTranscript): List<WearProtocol.CompletedTranscript> {
+    fun enqueue(context: Context, item: WearProtocol.CompletedTranscript): Boolean {
         val next = WearCompletedQueue.enqueue(load(context), item)
-        save(context, next)
-        return next
+        return save(context, next)
+    }
+
+    @Synchronized
+    fun findById(context: Context, noteId: String?): WearProtocol.CompletedTranscript? {
+        if (noteId.isNullOrBlank()) return null
+        return load(context).firstOrNull { it.noteId == noteId }
     }
 
     @Synchronized
@@ -41,9 +46,8 @@ object WearCompletedTranscriptStore {
     fun pendingCount(context: Context): Int = load(context).size
 
     @SuppressLint("ApplySharedPref")
-    private fun save(context: Context, items: List<WearProtocol.CompletedTranscript>) {
+    private fun save(context: Context, items: List<WearProtocol.CompletedTranscript>): Boolean =
         prefs(context).edit()
             .putString(PREF_COMPLETED_QUEUE, WearCompletedQueue.serialize(items))
             .commit()
-    }
 }

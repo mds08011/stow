@@ -16,6 +16,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import io.github.mds08011.stow.wear.databinding.ActivityWearMainBinding
+import io.github.mds08011.stow.wearcommon.WearProtocol
 
 /**
  * Single circular control screen for Stow Wear.
@@ -28,6 +29,9 @@ class WearMainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_AUTO_START = "auto_start"
+        const val EXTRA_INTENDED_ACTION = "intended_action"
+        const val INTENT_ACTION_START = "start"
+        const val INTENT_ACTION_STOP = "stop"
     }
 
     private lateinit var binding: ActivityWearMainBinding
@@ -69,12 +73,20 @@ class WearMainActivity : ComponentActivity() {
             toggleRecording()
         }
 
+        binding.btnMode.setOnClickListener {
+            WearRecordingService.toggleTargetMode()
+            renderState()
+            binding.btnRecord.requestFocus()
+        }
+
         binding.btnRetry.setOnClickListener {
             startForegroundAction(WearRecordingService.ACTION_RETRY_PENDING, forceRetry = true)
         }
 
         binding.tvStatus.setOnClickListener {
-            val full = WearRecordingService.liveLastTranscript
+            val full = WearRecordingService.liveLastTranscript?.takeIf { it.isNotBlank() }
+                ?: WearCompletedTranscriptStore.findById(this, WearRecordingService.liveLastNoteId)?.rawText
+                ?: WearCompletedTranscriptStore.load(this).lastOrNull()?.rawText
             if (!full.isNullOrBlank() && WearRecordingService.liveState == WearRecordingService.LIVE_IDLE) {
                 showTranscriptDialog(full)
             }
@@ -119,8 +131,14 @@ class WearMainActivity : ComponentActivity() {
 
     private fun handleLaunchIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
+            val intended = intent.getStringExtra(EXTRA_INTENDED_ACTION)
             intent.removeExtra(EXTRA_AUTO_START)
-            toggleRecording()
+            intent.removeExtra(EXTRA_INTENDED_ACTION)
+            when (intended) {
+                INTENT_ACTION_START -> if (!WearRecordingService.isCapturing()) toggleRecording()
+                INTENT_ACTION_STOP -> if (WearRecordingService.isCapturing()) toggleRecording()
+                else -> toggleRecording()
+            }
         }
     }
 
@@ -146,13 +164,23 @@ class WearMainActivity : ComponentActivity() {
     }
 
     private fun startRecordingService() {
-        startForegroundAction(WearRecordingService.ACTION_START)
+        val target = if (WearConfigStore.hasVikunjaConfig(this)) {
+            WearRecordingService.liveTargetMode
+        } else {
+            WearProtocol.TARGET_NOTE
+        }
+        startForegroundAction(WearRecordingService.ACTION_START, target = target)
     }
 
-    private fun startForegroundAction(actionName: String, forceRetry: Boolean = false) {
+    private fun startForegroundAction(
+        actionName: String,
+        forceRetry: Boolean = false,
+        target: String? = null
+    ) {
         val intent = Intent(this, WearRecordingService::class.java).apply {
             action = actionName
             if (forceRetry) putExtra(WearRecordingService.EXTRA_FORCE_RETRY, true)
+            if (target != null) putExtra(WearRecordingService.EXTRA_TARGET, target)
         }
         try {
             ContextCompat.startForegroundService(this, intent)
@@ -197,10 +225,12 @@ class WearMainActivity : ComponentActivity() {
         val state = WearRecordingService.liveState
         val waitingAudio = WearAudioQueueStore.waitingCount(this)
         val unsyncedText = WearCompletedTranscriptStore.pendingCount(this)
+        val hasVikunja = WearConfigStore.hasVikunjaConfig(this)
 
         when (state) {
             WearRecordingService.LIVE_RECORDING -> {
                 binding.tvHeader.visibility = View.GONE
+                binding.btnMode.visibility = View.GONE
                 binding.chronometer.visibility = View.VISIBLE
                 binding.chronometer.base = WearRecordingService.liveStartElapsed
                 binding.chronometer.start()
@@ -208,13 +238,18 @@ class WearMainActivity : ComponentActivity() {
                 binding.btnRecord.setImageResource(R.drawable.ic_stop)
                 binding.btnRecord.contentDescription = "Stop recording"
                 binding.btnRecord.isEnabled = true
-                binding.tvStatus.text = "Tap to stop"
+                binding.tvStatus.text = if (WearRecordingService.liveTargetMode == WearProtocol.TARGET_TASK && hasVikunja) {
+                    "Task · tap to stop"
+                } else {
+                    "Tap to stop"
+                }
                 binding.btnRetry.visibility = View.GONE
             }
             WearRecordingService.LIVE_SENDING -> {
                 binding.chronometer.stop()
                 binding.chronometer.visibility = View.GONE
                 binding.tvHeader.visibility = View.VISIBLE
+                binding.btnMode.visibility = View.GONE
                 binding.btnRecord.setBackgroundResource(R.drawable.btn_record_idle)
                 binding.btnRecord.setImageResource(R.drawable.ic_stat_mic)
                 binding.btnRecord.contentDescription = "Start recording"
@@ -226,6 +261,16 @@ class WearMainActivity : ComponentActivity() {
                 binding.chronometer.stop()
                 binding.chronometer.visibility = View.GONE
                 binding.tvHeader.visibility = View.VISIBLE
+                if (hasVikunja) {
+                    binding.btnMode.visibility = View.VISIBLE
+                    binding.btnMode.text = if (WearRecordingService.liveTargetMode == WearProtocol.TARGET_TASK) {
+                        "Mode: Task"
+                    } else {
+                        "Mode: Note"
+                    }
+                } else {
+                    binding.btnMode.visibility = View.GONE
+                }
                 binding.btnRecord.setBackgroundResource(R.drawable.btn_record_idle)
                 binding.btnRecord.setImageResource(R.drawable.ic_stat_mic)
                 binding.btnRecord.contentDescription = "Start recording"

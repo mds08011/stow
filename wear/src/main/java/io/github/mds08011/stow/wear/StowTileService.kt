@@ -38,7 +38,8 @@ class StowTileService : TileService() {
         requestParams: RequestBuilders.TileRequest
     ): ListenableFuture<TileBuilders.Tile> {
         val recording = WearRecordingService.isCapturing()
-        val waiting = WearAudioQueueStore.waitingCount(this)
+        val waiting = WearAudioQueueStore.waitingCount(this) +
+            WearCompletedTranscriptStore.pendingCount(this)
 
         val launchActivity = ActionBuilders.AndroidActivity.Builder()
             .setPackageName(packageName)
@@ -46,6 +47,12 @@ class StowTileService : TileService() {
             .addKeyToExtraMapping(
                 WearMainActivity.EXTRA_AUTO_START,
                 ActionBuilders.AndroidBooleanExtra.Builder().setValue(true).build()
+            )
+            .addKeyToExtraMapping(
+                WearMainActivity.EXTRA_INTENDED_ACTION,
+                ActionBuilders.AndroidStringExtra.Builder()
+                    .setValue(if (recording) WearMainActivity.INTENT_ACTION_STOP else WearMainActivity.INTENT_ACTION_START)
+                    .build()
             )
             .build()
 

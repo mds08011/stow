@@ -25,7 +25,13 @@ object WearConfigSync {
         val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
         val apiKey = prefs.getString("api_key", "").orEmpty().trim()
         val jargon = prefs.getString("api_jargon", "").orEmpty().trim()
-        val fingerprint = "${apiKey.hashCode()}:${apiKey.length}:${jargon.hashCode()}:${jargon.length}"
+        val bridge = BridgeConfig.load(appContext)
+        val vk = bridge.vikunjaConfig
+        val vkUrl = vk?.baseUrl.orEmpty()
+        val vkToken = vk?.token.orEmpty()
+        val vkProjectId = vk?.projectId ?: 0
+        val fingerprint = "${apiKey.hashCode()}:${apiKey.length}:${jargon.hashCode()}:${jargon.length}:" +
+            "${vkUrl.hashCode()}:${vkToken.hashCode()}:$vkProjectId"
 
         if (!force && lastSyncedFingerprint == fingerprint) {
             return
@@ -35,6 +41,9 @@ object WearConfigSync {
             val request = PutDataMapRequest.create(WearProtocol.CONFIG_DATA_PATH).apply {
                 dataMap.putString(WearProtocol.CONFIG_KEY_API_KEY, apiKey)
                 dataMap.putString(WearProtocol.CONFIG_KEY_JARGON, jargon)
+                dataMap.putString(WearProtocol.CONFIG_KEY_VIKUNJA_URL, vkUrl)
+                dataMap.putString(WearProtocol.CONFIG_KEY_VIKUNJA_TOKEN, vkToken)
+                dataMap.putInt(WearProtocol.CONFIG_KEY_VIKUNJA_PROJECT_ID, vkProjectId)
                 dataMap.putLong(WearProtocol.CONFIG_KEY_UPDATED_AT, System.currentTimeMillis())
             }.asPutDataRequest().setUrgent()
 

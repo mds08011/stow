@@ -41,7 +41,9 @@ class WearRecordingService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var currentFile: File? = null
     private var currentNoteId: String? = null
+    private var currentTarget: String = WearProtocol.TARGET_NOTE
     private var recordStartElapsed = 0L
+    private var recordStartWallMillis = 0L
     private var wakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val transferExecutor = Executors.newSingleThreadExecutor { r ->
@@ -69,7 +71,20 @@ class WearRecordingService : Service() {
         const val ACTION_STOP = "io.github.mds08011.stow.wear.ACTION_STOP"
         const val ACTION_RETRY_PENDING = "io.github.mds08011.stow.wear.ACTION_RETRY_PENDING"
         const val EXTRA_FORCE_RETRY = "extra_force_retry"
+        const val EXTRA_TARGET = "extra_target"
         const val BROADCAST_STATE = "io.github.mds08011.stow.wear.STATE_UPDATE"
+
+        @Volatile
+        var liveTargetMode: String = WearProtocol.TARGET_NOTE
+            private set
+
+        fun toggleTargetMode() {
+            liveTargetMode = if (liveTargetMode == WearProtocol.TARGET_TASK) {
+                WearProtocol.TARGET_NOTE
+            } else {
+                WearProtocol.TARGET_TASK
+            }
+        }
 
         const val LIVE_IDLE = "idle"
         const val LIVE_RECORDING = "recording"
@@ -123,14 +138,13 @@ class WearRecordingService : Service() {
                 return
             }
 
-            val isInterruptedTransfer = status.state == WearProtocol.STATUS_ERROR &&
-                status.detail.equals(TRANSFER_INTERRUPTED_DETAIL, ignoreCase = true)
-
-            if (isInterruptedTransfer) {
-                PhoneTransferClient.clearAwaitingAck(status.noteId)
-            } else {
+            // Strictly allowlist phone statuses that confirm Phone Stow durably owns the audio.
+            // Never delete watch audio on STATUS_ERROR or any unknown status.
+            if (WearProtocol.isWatchAudioDeletionAllowed(status.state)) {
                 PhoneTransferClient.markAcknowledged(status.noteId)
                 WearAudioQueueStore.acknowledgeById(context, status.noteId)
+            } else {
+                PhoneTransferClient.clearAwaitingAck(status.noteId)
             }
 
             val text = when (status.state) {
@@ -186,7 +200,11 @@ class WearRecordingService : Service() {
                     if (result.count > 0) {
                         liveLastNoteId = result.lastNoteId
                         liveLastTranscript = result.lastText
-                        val prefix = if (result.syncedToPhone) "Done: " else "Done (LTE): "
+                        val prefix = when {
+                            result.taskCreatedOnWatch -> "Task saved: "
+                            result.syncedToPhone -> "Done: "
+                            else -> "Done (LTE): "
+                        }
                         liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
                         vibrateDone(context)
                     }
@@ -249,7 +267,9 @@ class WearRecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         when (intent?.action) {
-            ACTION_START -> startRecording()
+            ACTION_START -> startRecording(
+                WearProtocol.sanitizeTarget(intent.getStringExtra(EXTRA_TARGET) ?: liveTargetMode)
+            )
             ACTION_STOP -> stopRecording()
             ACTION_RETRY_PENDING -> retryPending(
                 forceRetry = intent.getBooleanExtra(EXTRA_FORCE_RETRY, true)
@@ -282,8 +302,9 @@ class WearRecordingService : Service() {
         super.onDestroy()
     }
 
-    private fun startRecording() {
+    private fun startRecording(target: String = WearProtocol.TARGET_NOTE) {
         if (isRecording) return
+        currentTarget = WearProtocol.sanitizeTarget(target)
         createNotificationChannel()
         acquireWakeLock()
 
@@ -332,6 +353,7 @@ class WearRecordingService : Service() {
             currentFile = file
             currentNoteId = noteId
             recordStartElapsed = startElapsed
+            recordStartWallMillis = System.currentTimeMillis()
             isRecording = true
             liveStartElapsed = startElapsed
             liveState = LIVE_RECORDING
@@ -400,8 +422,9 @@ class WearRecordingService : Service() {
         mediaRecorder = null
         currentFile = null
         currentNoteId = null
+        val capturedAtMillis = recordStartWallMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+        recordStartWallMillis = 0L
         isRecording = false
-        vibrateStop(this)
 
         if (file == null || !file.exists() || file.length() == 0L || noteId == null) {
             file?.delete()
@@ -414,15 +437,27 @@ class WearRecordingService : Service() {
             return
         }
 
-        WearAudioQueueStore.enqueue(
+        val saved = WearAudioQueueStore.enqueue(
             this,
             WearPendingQueue.Item(
                 noteId = noteId,
                 path = file.absolutePath,
                 durationSeconds = durationSeconds,
-                recordedAtMillis = System.currentTimeMillis()
+                recordedAtMillis = capturedAtMillis,
+                target = currentTarget
             )
         )
+        currentTarget = WearProtocol.TARGET_NOTE
+        if (!saved) {
+            liveStatusText = "Storage full — could not save"
+            restoreSendingNotificationIfNeeded()
+            settleState()
+            broadcastUpdate(this)
+            WearSurfaceUpdater.refreshAll(this)
+            stopIfIdle()
+            return
+        }
+        vibrateStop(this)
         liveLastNoteId = noteId
         flushPendingAsync(forceRetry = false)
     }
@@ -528,7 +563,11 @@ class WearRecordingService : Service() {
                                 if (result.count > 0) {
                                     liveLastNoteId = result.lastNoteId
                                     liveLastTranscript = result.lastText
-                                    val prefix = if (result.syncedToPhone) "Done: " else "Done (LTE): "
+                                    val prefix = when {
+                                        result.taskCreatedOnWatch -> "Task saved: "
+                                        result.syncedToPhone -> "Done: "
+                                        else -> "Done (LTE): "
+                                    }
                                     liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
                                     vibrateDone(this@WearRecordingService)
                                 }

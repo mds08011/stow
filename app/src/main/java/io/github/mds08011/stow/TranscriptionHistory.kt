@@ -274,6 +274,9 @@ object TranscriptionHistory {
         return loaded
     }
 
+    @Volatile
+    private var lastWriteSucceeded: Boolean = true
+
     @Synchronized
     private fun saveEntries(context: Context, entries: List<Entry>) {
         cache = entries
@@ -283,13 +286,16 @@ object TranscriptionHistory {
             historyFile(context)
         } catch (e: Exception) {
             e.printStackTrace()
+            lastWriteSucceeded = false
             return
         }
         val snapshot = entries.toList()
         writeExecutor.execute {
             try {
                 writeAtomically(file, serializeEntries(snapshot))
+                lastWriteSucceeded = true
             } catch (e: Exception) {
+                lastWriteSucceeded = false
                 e.printStackTrace()
             }
         }
@@ -298,12 +304,15 @@ object TranscriptionHistory {
     /**
      * Waits for any queued history writes to finish on disk. Call from a background thread
      * before a service stops itself, so the process is not reclaimed mid-flush.
+     * Returns true only when the disk write completed without error or timeout.
      */
-    fun flush(timeoutMillis: Long = 5_000L) {
-        try {
+    fun flush(timeoutMillis: Long = 5_000L): Boolean {
+        return try {
             writeExecutor.submit {}.get(timeoutMillis, TimeUnit.MILLISECONDS)
+            lastWriteSucceeded
         } catch (e: Exception) {
             e.printStackTrace()
+            false
         }
     }
 

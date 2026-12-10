@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="watch_face_name">Stow Field</string>
+
+    <string name="config_theme_color">Accent color</string>
+    <string name="color_amber">Safety amber</string>
+    <string name="color_cyan">Field cyan</string>
+    <string name="color_green">Hi-vis green</string>
+    <string name="color_white">Crisp white</string>
+
+    <string name="config_clock_format">Clock format</string>
+    <string name="clock_24h">24-hour</string>
+    <string name="clock_12h">12-hour</string>
+
+    <string name="config_show_seconds">Active seconds</string>
+
+    <string name="slot_left">Left utility</string>
+    <string name="slot_center_mic">Stow mic</string>
+    <string name="slot_right">Right utility</string>
+    <string name="slot_bottom_left">Bottom left</string>
+    <string name="slot_bottom_right">Bottom right</string>
+</resources>

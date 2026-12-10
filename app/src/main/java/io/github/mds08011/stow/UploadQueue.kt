@@ -19,7 +19,15 @@ import org.json.JSONObject
  */
 object UploadQueue {
 
-    data class Item(val path: String, val durationSeconds: Int, val addedAtMillis: Long)
+    data class Item(
+        val path: String,
+        val durationSeconds: Int,
+        val addedAtMillis: Long,
+        val watchNoteId: String = "",
+        val watchNodeId: String = "",
+        val watchTarget: String = "",
+        val recordedAtMillis: Long = 0L
+    )
 
     const val PREF_QUEUE = "upload_queue"
 
@@ -33,7 +41,15 @@ object UploadQueue {
                 if (path.isEmpty()) {
                     null
                 } else {
-                    Item(path, obj.optInt("duration", 0), obj.optLong("addedAt", 0L))
+                    Item(
+                        path = path,
+                        durationSeconds = obj.optInt("duration", 0),
+                        addedAtMillis = obj.optLong("addedAt", 0L),
+                        watchNoteId = if (obj.isNull("watchNoteId")) "" else obj.optString("watchNoteId", ""),
+                        watchNodeId = if (obj.isNull("watchNodeId")) "" else obj.optString("watchNodeId", ""),
+                        watchTarget = if (obj.isNull("watchTarget")) "" else obj.optString("watchTarget", ""),
+                        recordedAtMillis = obj.optLong("recordedAt", 0L).coerceAtLeast(0L)
+                    )
                 }
             }
         } catch (e: Exception) {
@@ -44,12 +60,15 @@ object UploadQueue {
     fun serialize(items: List<Item>): String {
         val array = JSONArray()
         for (item in items) {
-            array.put(
-                JSONObject()
-                    .put("path", item.path)
-                    .put("duration", item.durationSeconds)
-                    .put("addedAt", item.addedAtMillis)
-            )
+            val obj = JSONObject()
+                .put("path", item.path)
+                .put("duration", item.durationSeconds)
+                .put("addedAt", item.addedAtMillis)
+            if (item.watchNoteId.isNotEmpty()) obj.put("watchNoteId", item.watchNoteId)
+            if (item.watchNodeId.isNotEmpty()) obj.put("watchNodeId", item.watchNodeId)
+            if (item.watchTarget.isNotEmpty()) obj.put("watchTarget", item.watchTarget)
+            if (item.recordedAtMillis > 0L) obj.put("recordedAt", item.recordedAtMillis)
+            array.put(obj)
         }
         return array.toString()
     }
@@ -138,6 +157,22 @@ object UploadQueue {
             save(prefs, after)
         }
         return after
+    }
+
+    /**
+     * Synchronous commit variant used when taking durable phone ownership of watch audio
+     * before acknowledging receipt back to the watch.
+     */
+    @Synchronized
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun updateCommit(prefs: SharedPreferences, transform: (List<Item>) -> List<Item>): Boolean {
+        val before = load(prefs)
+        val after = transform(before)
+        return prefs.edit()
+            .putString(PREF_QUEUE, serialize(after))
+            .remove(RecordingService.PREF_FAILED_AUDIO_PATH)
+            .remove(RecordingService.PREF_FAILED_AUDIO_DURATION)
+            .commit()
     }
 
     /** Writes the list and retires the legacy keys, which [load] has already folded in. */

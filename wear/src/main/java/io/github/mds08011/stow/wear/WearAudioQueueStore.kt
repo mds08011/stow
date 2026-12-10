@@ -35,10 +35,9 @@ object WearAudioQueueStore {
     }
 
     @Synchronized
-    fun enqueue(context: Context, item: WearPendingQueue.Item): List<WearPendingQueue.Item> {
+    fun enqueue(context: Context, item: WearPendingQueue.Item): Boolean {
         val next = WearPendingQueue.enqueue(loadExisting(context), item)
-        save(context, next)
-        return next
+        return save(context, next)
     }
 
     /**
@@ -68,9 +67,8 @@ object WearAudioQueueStore {
     }
 
     @SuppressLint("ApplySharedPref")
-    private fun save(context: Context, items: List<WearPendingQueue.Item>) {
+    private fun save(context: Context, items: List<WearPendingQueue.Item>): Boolean =
         prefs(context).edit()
             .putString(PREF_QUEUE, WearPendingQueue.serialize(items))
             .commit()
-    }
 }

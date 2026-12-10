@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="450dp"
+    android:height="450dp"
+    android:viewportWidth="450"
+    android:viewportHeight="450">
+
+    <!-- Pure black AMOLED circular dial -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M225,0 A225,225 0 1,1 224.99,0 Z" />
+
+    <!-- Top battery gauge track (-55 deg to +55 deg, r=208) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF262626"
+        android:strokeWidth="10"
+        android:strokeLineCap="round"
+        android:pathData="M54.6,105.7 A208,208 0 0,1 395.4,105.7" />
+
+    <!-- Top battery gauge active fill (~82%) in safety amber -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFF9F0A"
+        android:strokeWidth="10"
+        android:strokeLineCap="round"
+        android:pathData="M54.6,105.7 A208,208 0 0,1 350.0,59.0" />
+
+    <!-- Top battery bar indicator -->
+    <path
+        android:fillColor="#FFFF9F0A"
+        android:pathData="M190,46 h70 v12 h-70 z" />
+
+    <!-- Date bar -->
+    <path
+        android:fillColor="#FFB8B8B8"
+        android:pathData="M150,82 h150 v10 h-150 z" />
+
+    <!-- Hero 24h time silhouette -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M62,126 h54 v66 h-54 z M126,126 h54 v66 h-54 z M192,140 h10 v12 h-10 z M192,166 h10 v12 h-10 z M214,126 h54 v66 h-54 z M278,126 h54 v66 h-54 z" />
+
+    <!-- Active seconds in safety amber -->
+    <path
+        android:fillColor="#FFFF9F0A"
+        android:pathData="M348,158 h22 v34 h-22 z M376,158 h22 v34 h-22 z" />
+
+    <!-- Instrument divider -->
+    <path
+        android:fillColor="#FF2A2A2A"
+        android:pathData="M54,216 h342 v2 h-342 z" />
+
+    <!-- 5 Complication slots (center highlighted in safety amber for Stow Mic) -->
+    <path
+        android:fillColor="#FF141414"
+        android:strokeColor="#FF2E2E2E"
+        android:strokeWidth="2"
+        android:pathData="M62,230 h74 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-74 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
+    <path
+        android:fillColor="#FF1C160C"
+        android:strokeColor="#FFFF9F0A"
+        android:strokeWidth="3"
+        android:pathData="M180,230 h90 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-90 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
+    <!-- Mic glyph in center slot -->
+    <path
+        android:fillColor="#FFFF9F0A"
+        android:pathData="M225,248 a8,8 0 0,1 8,8 v14 a8,8 0 0,1 -16,0 v-14 a8,8 0 0,1 8,-8 z M211,270 h4 a10,10 0 0,0 20,0 h4 a14,14 0 0,1 -12,13.8 v6.2 h-4 v-6.2 a14,14 0 0,1 -12,-13.8 z" />
+    <path
+        android:fillColor="#FF141414"
+        android:strokeColor="#FF2E2E2E"
+        android:strokeWidth="2"
+        android:pathData="M314,230 h74 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-74 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
+    <path
+        android:fillColor="#FF141414"
+        android:strokeColor="#FF2E2E2E"
+        android:strokeWidth="2"
+        android:pathData="M124,328 h78 a16,16 0 0,1 16,16 v40 a16,16 0 0,1 -16,16 h-78 a16,16 0 0,1 -16,-16 v-40 a16,16 0 0,1 16,-16 z" />
+    <path
+        android:fillColor="#FF141414"
+        android:strokeColor="#FF2E2E2E"
+        android:strokeWidth="2"
+        android:pathData="M248,328 h78 a16,16 0 0,1 16,16 v40 a16,16 0 0,1 -16,16 h-78 a16,16 0 0,1 -16,-16 v-40 a16,16 0 0,1 16,-16 z" />
+</vector>

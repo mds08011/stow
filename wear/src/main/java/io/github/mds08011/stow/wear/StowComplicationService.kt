@@ -26,7 +26,8 @@ class StowComplicationService : SuspendingComplicationDataSourceService() {
 
     override suspend fun onComplicationRequest(request: ComplicationRequest): ComplicationData? {
         val recording = WearRecordingService.isCapturing()
-        val waiting = WearAudioQueueStore.waitingCount(this)
+        val waiting = WearAudioQueueStore.waitingCount(this) +
+            WearCompletedTranscriptStore.pendingCount(this)
         return buildData(request.complicationType, recording, waiting, createTapAction())
     }
 

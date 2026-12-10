@@ -52,10 +52,12 @@ class QuickCopyActivity : Activity() {
         val entry = if (entryId.isNotBlank()) TranscriptionHistory.getById(this, entryId) else null
         val text = entry?.displayText().orEmpty()
 
+        var copySucceeded = false
         if (text.isNotBlank()) {
             try {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Transcription", text))
+                copySucceeded = true
                 Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
             } catch (_: Exception) {
                 Toast.makeText(this, "Could not copy — open Stow", Toast.LENGTH_SHORT).show()
@@ -64,17 +66,19 @@ class QuickCopyActivity : Activity() {
             Toast.makeText(this, "Transcription not found", Toast.LENGTH_SHORT).show()
         }
 
-        val prefs = getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getString(RecordingService.PREF_PENDING_RESULT_ID, null) == entryId) {
-            prefs.edit()
-                .remove(RecordingService.PREF_PENDING_RESULT_ID)
-                .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
-                .apply()
-        }
-        try {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .cancel(RecordingService.RESULT_NOTIFICATION_ID)
-        } catch (_: Exception) {
+        if (copySucceeded) {
+            val prefs = getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString(RecordingService.PREF_PENDING_RESULT_ID, null) == entryId) {
+                prefs.edit()
+                    .remove(RecordingService.PREF_PENDING_RESULT_ID)
+                    .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
+                    .apply()
+                try {
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .cancel(RecordingService.RESULT_NOTIFICATION_ID)
+                } catch (_: Exception) {
+                }
+            }
         }
         finish()
         @Suppress("DEPRECATION")

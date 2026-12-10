@@ -23,6 +23,22 @@
             android:textColor="#BDBDBD"
             android:textSize="12sp" />
 
+        <Button
+            android:id="@+id/btnMode"
+            android:layout_width="wrap_content"
+            android:layout_height="22dp"
+            android:layout_marginTop="2dp"
+            android:background="@drawable/btn_retry_chip"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="Note"
+            android:textAllCaps="false"
+            android:textColor="#FF9F0A"
+            android:textSize="10sp"
+            android:visibility="gone" />
+
         <Chronometer
             android:id="@+id/chronometer"
             android:layout_width="wrap_content"

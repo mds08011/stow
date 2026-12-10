@@ -29,9 +29,11 @@ class WearAudioListenerService : WearableListenerService() {
 
     companion object {
         private const val TAG = "StowWearListener"
-        private const val PREF_RECENT_WATCH_IDS = "recent_watch_note_ids"
+        private const val PREF_RECENT_AUDIO_IDS = "recent_watch_audio_ids"
+        private const val PREF_RECENT_TRANSCRIPT_IDS = "recent_watch_transcript_ids"
         private const val MAX_RECENT_IDS = 32
         private const val STREAM_TIMEOUT_SECONDS = 20L
+        private const val MAX_TRANSCRIPT_STREAM_BYTES = 2 * 1024 * 1024
         private const val WAKELOCK_TIMEOUT_MS = 2L * 60 * 1000
 
         internal fun isDuplicateNoteId(csv: String?, noteId: String): Boolean {
@@ -49,11 +51,18 @@ class WearAudioListenerService : WearableListenerService() {
     override fun onMessageReceived(messageEvent: MessageEvent) {
         if (messageEvent.path != WearProtocol.TRANSCRIPT_MESSAGE_PATH) return
         val transcript = WearProtocol.decodeTranscript(messageEvent.data) ?: return
+        handleStandaloneTranscript(transcript, messageEvent.sourceNodeId)
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun handleStandaloneTranscript(
+        transcript: WearProtocol.CompletedTranscript,
+        nodeId: String
+    ) {
         val appContext = applicationContext
-        val nodeId = messageEvent.sourceNodeId
         val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
 
-        if (isDuplicateNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), transcript.noteId)) {
+        if (isDuplicateNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)) {
             Log.i(TAG, "Ignoring duplicate standalone watch transcript ${transcript.noteId}")
             WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
             return
@@ -76,13 +85,27 @@ class WearAudioListenerService : WearableListenerService() {
             WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
             return
         }
-        TranscriptionHistory.flush()
+        if (!TranscriptionHistory.flush()) {
+            Log.e(TAG, "History disk flush failed for standalone note ${transcript.noteId}; withholding SYNCED ACK")
+            return
+        }
 
-        val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), transcript.noteId)
-        prefs.edit().putString(PREF_RECENT_WATCH_IDS, updatedIds).apply()
+        val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)
+        prefs.edit().putString(PREF_RECENT_TRANSCRIPT_IDS, updatedIds).commit()
 
         WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
         WearConfigSync.sync(appContext)
+        WebhookDropClient.enqueueWatchTranscript(
+            context = appContext,
+            noteId = transcript.noteId,
+            text = transcript.rawText,
+            recordedAtMillis = entry.timestampMillis,
+            durationSeconds = transcript.durationSeconds,
+            route = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
+            model = transcript.model,
+            target = transcript.target,
+            taskCreatedOnWatch = transcript.taskCreatedOnWatch
+        )
         Log.i(TAG, "Synced standalone watch note ${transcript.noteId} into History (${entry.id})")
 
         val phoneBusy = RecordingService.liveState != RecordingService.LIVE_IDLE || RecordingService.uploadInFlight
@@ -110,7 +133,13 @@ class WearAudioListenerService : WearableListenerService() {
         }
     }
 
+    @android.annotation.SuppressLint("ApplySharedPref")
     override fun onChannelOpened(channel: ChannelClient.Channel) {
+        val transcriptStreamNoteId = WearProtocol.parseTranscriptChannelPath(channel.path)
+        if (transcriptStreamNoteId != null) {
+            receiveOversizedTranscriptChannel(channel, transcriptStreamNoteId)
+            return
+        }
         val meta = WearProtocol.parseAudioChannelPath(channel.path) ?: return
         val appContext = applicationContext
         val nodeId = channel.nodeId
@@ -131,8 +160,8 @@ class WearAudioListenerService : WearableListenerService() {
             WearConfigSync.sync(appContext)
 
             val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
-            if (isDuplicateNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), meta.noteId)) {
-                Log.i(TAG, "Ignoring duplicate watch note ${meta.noteId}")
+            if (isDuplicateNoteId(prefs.getString(PREF_RECENT_AUDIO_IDS, null), meta.noteId)) {
+                Log.i(TAG, "Ignoring duplicate watch audio ${meta.noteId}")
                 closeQuietly(channelClient, channel)
                 WearStatusSender.send(appContext, nodeId, meta.noteId, WearProtocol.STATUS_RECEIVED)
                 return
@@ -163,14 +192,18 @@ class WearAudioListenerService : WearableListenerService() {
                 }
                 closeQuietly(channelClient, channel)
 
-                if (totalBytes <= 0L) {
+                if (totalBytes <= 0L || (meta.expectedBytes > 0L && totalBytes != meta.expectedBytes)) {
+                    Log.w(
+                        TAG,
+                        "Rejecting incomplete watch audio ${meta.noteId} (got=$totalBytes, expected=${meta.expectedBytes})"
+                    )
                     partFile.delete()
                     WearStatusSender.send(
                         appContext,
                         nodeId,
                         meta.noteId,
                         WearProtocol.STATUS_ERROR,
-                        "Empty watch recording"
+                        "Transfer interrupted"
                     )
                     return
                 }
@@ -181,10 +214,36 @@ class WearAudioListenerService : WearableListenerService() {
                     partFile.delete()
                 }
 
-                val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_WATCH_IDS, null), meta.noteId)
-                prefs.edit().putString(PREF_RECENT_WATCH_IDS, updatedIds).apply()
+                // Durably checkpoint phone ownership in UploadQueue BEFORE acknowledging receipt.
+                val queuedItem = UploadQueue.Item(
+                    path = destFile.absolutePath,
+                    durationSeconds = meta.durationSeconds,
+                    addedAtMillis = System.currentTimeMillis(),
+                    watchNoteId = meta.noteId,
+                    watchNodeId = nodeId,
+                    watchTarget = meta.target,
+                    recordedAtMillis = meta.recordedAtMillis
+                )
+                val queueCommitted = UploadQueue.updateCommit(prefs) {
+                    UploadQueue.addOrMoveToBack(it, queuedItem)
+                }
+                if (!queueCommitted) {
+                    Log.e(TAG, "Failed committing UploadQueue for watch audio ${meta.noteId}; withholding ACK")
+                    WearStatusSender.send(
+                        appContext,
+                        nodeId,
+                        meta.noteId,
+                        WearProtocol.STATUS_ERROR,
+                        "Phone storage full"
+                    )
+                    return
+                }
+                prefs.edit().putBoolean(RecordingService.PREF_FAILED_AUTO_SEND, true).commit()
 
-                Log.i(TAG, "Received watch note ${meta.noteId} ($totalBytes bytes, ${meta.durationSeconds}s)")
+                val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_AUDIO_IDS, null), meta.noteId)
+                prefs.edit().putString(PREF_RECENT_AUDIO_IDS, updatedIds).commit()
+
+                Log.i(TAG, "Durably queued watch note ${meta.noteId} ($totalBytes bytes, ${meta.durationSeconds}s)")
                 WearStatusSender.send(appContext, nodeId, meta.noteId, WearProtocol.STATUS_RECEIVED)
 
                 RecordingService.ingestWatchAudio(
@@ -192,7 +251,9 @@ class WearAudioListenerService : WearableListenerService() {
                     file = destFile,
                     durationSeconds = meta.durationSeconds,
                     noteId = meta.noteId,
-                    nodeId = nodeId
+                    nodeId = nodeId,
+                    target = meta.target,
+                    recordedAtMillis = meta.recordedAtMillis
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Failed receiving watch audio ${meta.noteId}", e)
@@ -211,6 +272,39 @@ class WearAudioListenerService : WearableListenerService() {
                 if (wakeLock?.isHeld == true) wakeLock.release()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun receiveOversizedTranscriptChannel(channel: ChannelClient.Channel, noteId: String) {
+        val appContext = applicationContext
+        val channelClient = Wearable.getChannelClient(appContext)
+        try {
+            val inputStream = Tasks.await(
+                channelClient.getInputStream(channel),
+                STREAM_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS
+            )
+            val bytes = inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_TRANSCRIPT_STREAM_BYTES) {
+                        throw IllegalStateException("Oversized transcript stream for $noteId")
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            }
+            closeQuietly(channelClient, channel)
+            val transcript = WearProtocol.decodeTranscript(bytes) ?: return
+            handleStandaloneTranscript(transcript, channel.nodeId)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed receiving oversized standalone transcript $noteId", e)
+            closeQuietly(channelClient, channel)
         }
     }
 

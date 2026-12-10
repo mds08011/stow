@@ -28,7 +28,9 @@ object WearCompletedQueue {
                         model = WearProtocol.stringOrEmpty(obj, "model"),
                         avgLogprob = WearProtocol.optFiniteDouble(obj, "avgLogprob"),
                         maxNoSpeechProb = WearProtocol.optFiniteDouble(obj, "maxNoSpeechProb"),
-                        maxCompressionRatio = WearProtocol.optFiniteDouble(obj, "maxCompressionRatio")
+                        maxCompressionRatio = WearProtocol.optFiniteDouble(obj, "maxCompressionRatio"),
+                        target = WearProtocol.sanitizeTarget(WearProtocol.stringOrEmpty(obj, "target")),
+                        taskCreatedOnWatch = obj.optBoolean("taskCreatedOnWatch", false)
                     )
                 }
             }
@@ -46,6 +48,8 @@ object WearCompletedQueue {
                 .put("duration", item.durationSeconds.coerceAtLeast(0))
                 .put("timestamp", item.timestampMillis)
                 .put("model", item.model)
+                .put("target", WearProtocol.sanitizeTarget(item.target))
+                .put("taskCreatedOnWatch", item.taskCreatedOnWatch)
             item.avgLogprob?.let { obj.put("avgLogprob", it) }
             item.maxNoSpeechProb?.let { obj.put("maxNoSpeechProb", it) }
             item.maxCompressionRatio?.let { obj.put("maxCompressionRatio", it) }

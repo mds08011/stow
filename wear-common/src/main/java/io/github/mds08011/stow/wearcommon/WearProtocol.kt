@@ -22,14 +22,27 @@ object WearProtocol {
     /** MessageClient path for phone -> watch status updates. */
     const val STATUS_MESSAGE_PATH = "/stow/v1/status"
 
-    /** DataClient path for phone -> watch Groq key & Jargon Dictionary sync. */
+    /** DataClient path for phone -> watch Groq key, Jargon Dictionary, and optional Vikunja sync. */
     const val CONFIG_DATA_PATH = "/stow/v1/config"
     const val CONFIG_KEY_API_KEY = "api_key"
     const val CONFIG_KEY_JARGON = "api_jargon"
     const val CONFIG_KEY_UPDATED_AT = "updated_at"
+    const val CONFIG_KEY_VIKUNJA_URL = "vikunja_url"
+    const val CONFIG_KEY_VIKUNJA_TOKEN = "vikunja_token"
+    const val CONFIG_KEY_VIKUNJA_PROJECT_ID = "vikunja_project_id"
 
-    /** MessageClient path for watch -> phone standalone transcript History sync. */
+    /** Optional note capture targets for watch dictations. */
+    const val TARGET_NOTE = "note"
+    const val TARGET_TASK = "task"
+
+    /** MessageClient path for watch -> phone standalone transcript History sync (<= 90 KB). */
     const val TRANSCRIPT_MESSAGE_PATH = "/stow/v1/transcript"
+
+    /** ChannelClient path prefix for oversized standalone transcripts (> 90 KB). */
+    const val TRANSCRIPT_CHANNEL_PREFIX = "/stow/v1/transcript-stream/"
+
+    /** Conservative cap below Play Services MessageClient's 100 KB payload limit. */
+    const val MAX_MESSAGE_BYTES = 90_000
 
     /** Route labels recorded in Phone Stow's History for watch-originated notes. */
     const val WATCH_ROUTE_LABEL = "Watch mic"
@@ -51,7 +64,10 @@ object WearProtocol {
 
     data class AudioChannelMeta(
         val noteId: String,
-        val durationSeconds: Int
+        val durationSeconds: Int,
+        val target: String = TARGET_NOTE,
+        val expectedBytes: Long = 0L,
+        val recordedAtMillis: Long = 0L
     )
 
     data class WatchStatus(
@@ -68,14 +84,47 @@ object WearProtocol {
         val model: String,
         val avgLogprob: Double? = null,
         val maxNoSpeechProb: Double? = null,
-        val maxCompressionRatio: Double? = null
+        val maxCompressionRatio: Double? = null,
+        val target: String = TARGET_NOTE,
+        val taskCreatedOnWatch: Boolean = false
     )
 
-    /** Builds a ChannelClient path carrying the watch note id and duration in seconds. */
-    fun buildAudioChannelPath(noteId: String, durationSeconds: Int): String {
+    fun sanitizeTarget(raw: String?): String =
+        if (raw?.trim()?.lowercase() == TARGET_TASK) TARGET_TASK else TARGET_NOTE
+
+    /**
+     * Explicit allowlist of phone statuses that prove Phone Stow durably owns the watch audio
+     * and authorize deleting the local .m4a copy on the watch. Never delete on error or unknown.
+     */
+    fun isWatchAudioDeletionAllowed(state: String?): Boolean = when (state) {
+        STATUS_RECEIVED, STATUS_QUEUED, STATUS_DONE -> true
+        else -> false
+    }
+
+    /**
+     * Builds a ChannelClient path carrying note id, duration, target, expected byte length, and
+     * capture-start timestamp so Phone Stow can reject truncated transfers and preserve capture time.
+     */
+    fun buildAudioChannelPath(
+        noteId: String,
+        durationSeconds: Int,
+        target: String = TARGET_NOTE,
+        expectedBytes: Long = 0L,
+        recordedAtMillis: Long = 0L
+    ): String {
         val safeId = sanitizeId(noteId)
         val clampedDuration = durationSeconds.coerceAtLeast(0)
-        return "$AUDIO_CHANNEL_PREFIX$safeId/$clampedDuration"
+        val cleanTarget = sanitizeTarget(target)
+        val safeBytes = expectedBytes.coerceAtLeast(0L)
+        val safeRecordedAt = recordedAtMillis.coerceAtLeast(0L)
+        return when {
+            safeBytes > 0L || safeRecordedAt > 0L ->
+                "$AUDIO_CHANNEL_PREFIX$safeId/$clampedDuration/$cleanTarget/$safeBytes/$safeRecordedAt"
+            cleanTarget != TARGET_NOTE ->
+                "$AUDIO_CHANNEL_PREFIX$safeId/$clampedDuration/$cleanTarget"
+            else ->
+                "$AUDIO_CHANNEL_PREFIX$safeId/$clampedDuration"
+        }
     }
 
     /** Parses a ChannelClient path created by [buildAudioChannelPath], or null if invalid. */
@@ -83,11 +132,38 @@ object WearProtocol {
         if (path.isNullOrBlank() || !path.startsWith(AUDIO_CHANNEL_PREFIX)) return null
         val rest = path.removePrefix(AUDIO_CHANNEL_PREFIX)
         val parts = rest.split('/')
-        if (parts.size != 2) return null
+        if (parts.size != 2 && parts.size != 3 && parts.size != 5) return null
         val noteId = parts[0].trim()
         if (noteId.isEmpty() || SAFE_ID_CHARS.containsMatchIn(noteId)) return null
         val duration = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        return AudioChannelMeta(noteId = noteId, durationSeconds = duration)
+        val target = if (parts.size >= 3) sanitizeTarget(parts[2]) else TARGET_NOTE
+        val expectedBytes = if (parts.size == 5) {
+            parts[3].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        } else {
+            0L
+        }
+        val recordedAt = if (parts.size == 5) {
+            parts[4].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        } else {
+            0L
+        }
+        return AudioChannelMeta(
+            noteId = noteId,
+            durationSeconds = duration,
+            target = target,
+            expectedBytes = expectedBytes,
+            recordedAtMillis = recordedAt
+        )
+    }
+
+    fun buildTranscriptChannelPath(noteId: String): String =
+        "$TRANSCRIPT_CHANNEL_PREFIX${sanitizeId(noteId)}"
+
+    fun parseTranscriptChannelPath(path: String?): String? {
+        if (path.isNullOrBlank() || !path.startsWith(TRANSCRIPT_CHANNEL_PREFIX)) return null
+        val noteId = path.removePrefix(TRANSCRIPT_CHANNEL_PREFIX).trim()
+        if (noteId.isEmpty() || SAFE_ID_CHARS.containsMatchIn(noteId)) return null
+        return noteId
     }
 
     fun sanitizeId(raw: String): String {
@@ -131,6 +207,8 @@ object WearProtocol {
             .put("duration", transcript.durationSeconds.coerceAtLeast(0))
             .put("timestamp", transcript.timestampMillis)
             .put("model", transcript.model)
+            .put("target", sanitizeTarget(transcript.target))
+            .put("taskCreatedOnWatch", transcript.taskCreatedOnWatch)
         transcript.avgLogprob?.let { json.put("avgLogprob", it) }
         transcript.maxNoSpeechProb?.let { json.put("maxNoSpeechProb", it) }
         transcript.maxCompressionRatio?.let { json.put("maxCompressionRatio", it) }
@@ -152,7 +230,9 @@ object WearProtocol {
                 model = stringOrEmpty(json, "model"),
                 avgLogprob = optFiniteDouble(json, "avgLogprob"),
                 maxNoSpeechProb = optFiniteDouble(json, "maxNoSpeechProb"),
-                maxCompressionRatio = optFiniteDouble(json, "maxCompressionRatio")
+                maxCompressionRatio = optFiniteDouble(json, "maxCompressionRatio"),
+                target = sanitizeTarget(stringOrEmpty(json, "target")),
+                taskCreatedOnWatch = json.optBoolean("taskCreatedOnWatch", false)
             )
         } catch (_: Exception) {
             null

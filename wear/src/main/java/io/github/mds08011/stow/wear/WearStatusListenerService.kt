@@ -39,8 +39,28 @@ class WearStatusListenerService : WearableListenerService() {
                     val apiKey = dataMap.getString(WearProtocol.CONFIG_KEY_API_KEY, "").orEmpty()
                     val jargon = dataMap.getString(WearProtocol.CONFIG_KEY_JARGON, "").orEmpty()
                     val updatedAt = dataMap.getLong(WearProtocol.CONFIG_KEY_UPDATED_AT, 0L)
-                    WearConfigStore.save(appContext, apiKey, jargon, updatedAt)
-                    Log.i(TAG, "Saved synced config from phone (hasKey=${apiKey.isNotBlank()})")
+                    val vikunjaUrl = dataMap.getString(WearProtocol.CONFIG_KEY_VIKUNJA_URL, "").orEmpty()
+                    val vikunjaToken = dataMap.getString(WearProtocol.CONFIG_KEY_VIKUNJA_TOKEN, "").orEmpty()
+                    val vikunjaProjectId = dataMap.getInt(WearProtocol.CONFIG_KEY_VIKUNJA_PROJECT_ID, 0)
+                    val hadKey = WearConfigStore.hasApiKey(appContext)
+                    WearConfigStore.save(
+                        appContext,
+                        apiKey,
+                        jargon,
+                        updatedAt,
+                        vikunjaUrl,
+                        vikunjaToken,
+                        vikunjaProjectId
+                    )
+                    WearRecordingService.broadcastUpdate(appContext)
+                    Log.i(TAG, "Saved synced config from phone (hasKey=${apiKey.isNotBlank()}, hasVikunja=${vikunjaUrl.isNotBlank()})")
+                    if (!hadKey && apiKey.isNotBlank() &&
+                        WearRecordingService.liveState == WearRecordingService.LIVE_IDLE &&
+                        WearAudioQueueStore.waitingCount(appContext) > 0
+                    ) {
+                        val result = PhoneTransferClient.flushQueue(appContext, forceRetryAwaitingAck = false)
+                        WearRecordingService.notifyAutoFlushResult(appContext, result)
+                    }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed reading synced config DataItem", e)
                 }

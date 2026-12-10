@@ -62,6 +62,8 @@ class RecordingService : Service() {
         const val EXTRA_WATCH_DURATION = "EXTRA_WATCH_DURATION"
         const val EXTRA_WATCH_NOTE_ID = "EXTRA_WATCH_NOTE_ID"
         const val EXTRA_WATCH_NODE_ID = "EXTRA_WATCH_NODE_ID"
+        const val EXTRA_WATCH_TARGET = "EXTRA_WATCH_TARGET"
+        const val EXTRA_WATCH_RECORDED_AT = "EXTRA_WATCH_RECORDED_AT"
         /** Watch dictations stay raw-only even when Phone Stow has auto-polish enabled. */
         const val EXTRA_SKIP_AUTO_POLISH = "EXTRA_SKIP_AUTO_POLISH"
         
@@ -335,7 +337,12 @@ class RecordingService : Service() {
         /** Follow-up once the routed device is known, so STATE_RECORDING stays instant. */
         const val STATE_ROUTE = "STATE_ROUTE"
 
-        private data class WatchOrigin(val noteId: String, val nodeId: String)
+        private data class WatchOrigin(
+            val noteId: String,
+            val nodeId: String,
+            val target: String = WearProtocol.TARGET_NOTE,
+            val recordedAtMillis: Long = 0L
+        )
 
         private val watchOrigins = java.util.concurrent.ConcurrentHashMap<String, WatchOrigin>()
 
@@ -353,15 +360,21 @@ class RecordingService : Service() {
             file: File,
             durationSeconds: Int,
             noteId: String,
-            nodeId: String
+            nodeId: String,
+            target: String = WearProtocol.TARGET_NOTE,
+            recordedAtMillis: Long = 0L
         ) {
-            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId)
+            val cleanTarget = WearProtocol.sanitizeTarget(target)
+            val safeRecordedAt = recordedAtMillis.coerceAtLeast(0L)
+            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId, cleanTarget, safeRecordedAt)
             val intent = Intent(context, RecordingService::class.java).apply {
                 action = ACTION_INGEST_WATCH_AUDIO
                 putExtra(EXTRA_WATCH_FILE_PATH, file.absolutePath)
                 putExtra(EXTRA_WATCH_DURATION, durationSeconds)
                 putExtra(EXTRA_WATCH_NOTE_ID, noteId)
                 putExtra(EXTRA_WATCH_NODE_ID, nodeId)
+                putExtra(EXTRA_WATCH_TARGET, cleanTarget)
+                putExtra(EXTRA_WATCH_RECORDED_AT, safeRecordedAt)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -372,7 +385,15 @@ class RecordingService : Service() {
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "Background watch ingest refused; queuing for next open", e)
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
+                val item = UploadQueue.Item(
+                    path = file.absolutePath,
+                    durationSeconds = durationSeconds,
+                    addedAtMillis = System.currentTimeMillis(),
+                    watchNoteId = noteId,
+                    watchNodeId = nodeId,
+                    watchTarget = cleanTarget,
+                    recordedAtMillis = safeRecordedAt
+                )
                 UploadQueue.update(prefs) { UploadQueue.addOrMoveToBack(it, item) }
                 prefs.edit().putBoolean(PREF_FAILED_AUTO_SEND, true).apply()
                 WearStatusSender.send(
@@ -420,6 +441,7 @@ class RecordingService : Service() {
                     .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
                     .setSmallIcon(android.R.drawable.ic_menu_edit)
                     .setContentIntent(pendingIntent)
+                    .setLocalOnly(true)
                     .setAutoCancel(true)
 
                 if (!entryId.isNullOrBlank()) {
@@ -465,6 +487,7 @@ class RecordingService : Service() {
                 val text = "Watch note saved on phone. Tap to open Stow and transcribe."
                 val notification = NotificationCompat.Builder(context, RESULT_CHANNEL_ID)
                     .setContentTitle("Watch note received")
+                    .setLocalOnly(true)
                     .setContentText(text)
                     .setSmallIcon(R.drawable.ic_stat_mic)
                     .setContentIntent(pendingIntent)
@@ -780,6 +803,7 @@ class RecordingService : Service() {
             .setContentTitle("Stow")
             .setContentText(if (paused) "Recording paused" else "Recording in progress...")
             .setSmallIcon(R.drawable.ic_stat_mic)
+            .setLocalOnly(true)
             .setOngoing(true)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -945,6 +969,7 @@ class RecordingService : Service() {
             .setContentTitle("Stow")
             .setContentText("Uploading and Transcribing...")
             .setSmallIcon(android.R.drawable.ic_popup_sync)
+            .setLocalOnly(true)
             .setOngoing(true)
             .build()
 
@@ -962,7 +987,16 @@ class RecordingService : Service() {
     ) {
         if (!file.exists()) return
         val prefs = prefs()
-        val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
+        val origin = watchOrigins[file.absolutePath]
+        val item = UploadQueue.Item(
+            path = file.absolutePath,
+            durationSeconds = durationSeconds,
+            addedAtMillis = System.currentTimeMillis(),
+            watchNoteId = origin?.noteId.orEmpty(),
+            watchNodeId = origin?.nodeId.orEmpty(),
+            watchTarget = origin?.target.orEmpty(),
+            recordedAtMillis = origin?.recordedAtMillis ?: 0L
+        )
         UploadQueue.update(prefs) { UploadQueue.addOrMoveToBack(it, item) }
         clearRecordingPending(file)
         val edit = prefs.edit()
@@ -1200,6 +1234,16 @@ class RecordingService : Service() {
             return
         }
         val run = if (sendable.isEmpty()) present.take(1) else sendable
+        for (queued in run) {
+            if (queued.watchNoteId.isNotBlank() && !watchOrigins.containsKey(queued.path)) {
+                watchOrigins[queued.path] = WatchOrigin(
+                    noteId = queued.watchNoteId,
+                    nodeId = queued.watchNodeId,
+                    target = WearProtocol.sanitizeTarget(queued.watchTarget),
+                    recordedAtMillis = queued.recordedAtMillis
+                )
+            }
+        }
         val first = run.first()
         synchronized(chainLock) {
             uploadInFlight = true
@@ -1238,6 +1282,8 @@ class RecordingService : Service() {
         val durationSeconds = intent.getIntExtra(EXTRA_WATCH_DURATION, 0).coerceAtLeast(0)
         val noteId = intent.getStringExtra(EXTRA_WATCH_NOTE_ID).orEmpty()
         val nodeId = intent.getStringExtra(EXTRA_WATCH_NODE_ID).orEmpty()
+        val target = WearProtocol.sanitizeTarget(intent.getStringExtra(EXTRA_WATCH_TARGET))
+        val recordedAtMillis = intent.getLongExtra(EXTRA_WATCH_RECORDED_AT, 0L).coerceAtLeast(0L)
         val file = path?.let { File(it) }
         if (file == null || !file.exists() || file.length() == 0L) {
             stopIfIdle()
@@ -1251,7 +1297,7 @@ class RecordingService : Service() {
 
         routes[file.absolutePath] = WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
         if (noteId.isNotBlank() && nodeId.isNotBlank()) {
-            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId)
+            watchOrigins[file.absolutePath] = WatchOrigin(noteId, nodeId, target, recordedAtMillis)
         }
 
         if (apiKey.isBlank()) {
@@ -1275,7 +1321,15 @@ class RecordingService : Service() {
         val joined = synchronized(chainLock) {
             quietRun = false
             if (uploadInFlight) {
-                val item = UploadQueue.Item(file.absolutePath, durationSeconds, System.currentTimeMillis())
+                val item = UploadQueue.Item(
+                    path = file.absolutePath,
+                    durationSeconds = durationSeconds,
+                    addedAtMillis = System.currentTimeMillis(),
+                    watchNoteId = noteId,
+                    watchNodeId = nodeId,
+                    watchTarget = target,
+                    recordedAtMillis = recordedAtMillis
+                )
                 UploadQueue.update(prefs) { UploadQueue.addOrMoveToBack(it, item) }
                 retryRun.add(item)
                 true
@@ -1484,11 +1538,15 @@ class RecordingService : Service() {
                     } else {
                         null
                     }
+                    val originForTimestamp = watchOrigins[file.absolutePath]
+                    val capturedAt = originForTimestamp?.recordedAtMillis?.takeIf { it > 0L }
+                        ?: System.currentTimeMillis()
                     entry = TranscriptionHistory.add(
                         context = this@RecordingService,
                         rawText = parsed.text,
                         polishedText = null,
                         durationSeconds = durationSeconds,
+                        timestampMillis = capturedAt,
                         routeLabel = route?.first,
                         routeSampleRate = route?.second,
                         avgLogprob = parsed.avgLogprob,
@@ -1505,13 +1563,26 @@ class RecordingService : Service() {
                 val text = parsed.text
                 val watchOrigin = watchOrigins.remove(file.absolutePath)
                 val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
-                if (watchOrigin != null) {
+                if (watchOrigin != null && watchOrigin.nodeId.isNotBlank()) {
                     WearStatusSender.send(
                         this@RecordingService,
                         watchOrigin.nodeId,
                         watchOrigin.noteId,
                         WearProtocol.STATUS_DONE,
                         WearProtocol.previewSnippet(text)
+                    )
+                }
+                if (isWatchNote) {
+                    WebhookDropClient.enqueueWatchTranscript(
+                        context = this@RecordingService,
+                        noteId = watchOrigin?.noteId ?: entry?.id ?: file.nameWithoutExtension,
+                        text = text,
+                        recordedAtMillis = entry?.timestampMillis ?: System.currentTimeMillis(),
+                        durationSeconds = durationSeconds,
+                        route = WearProtocol.WATCH_ROUTE_LABEL,
+                        model = chosen,
+                        target = watchOrigin?.target ?: WearProtocol.TARGET_NOTE,
+                        taskCreatedOnWatch = false
                     )
                 }
 
@@ -1701,6 +1772,7 @@ class RecordingService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentIntent(pendingIntent)
+            .setLocalOnly(true)
             .setAutoCancel(true)
             .build()
         try {
