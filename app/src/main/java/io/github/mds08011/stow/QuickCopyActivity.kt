@@ -72,6 +72,7 @@ class QuickCopyActivity : Activity() {
                 prefs.edit()
                     .remove(RecordingService.PREF_PENDING_RESULT_ID)
                     .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
+                    .remove(RecordingService.PREF_PENDING_RESULT_COPIED)
                     .apply()
                 try {
                     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)

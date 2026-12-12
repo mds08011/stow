@@ -500,8 +500,8 @@
         <ComplicationSlot x="0" y="0" width="450" height="450"
             slotId="14" name="slot_left_rim" displayName="slot_left_rim"
             supportedTypes="RANGED_VALUE EMPTY">
-            <BoundingArc centerX="225" centerY="225" width="416" height="416" thickness="28"
-                isRoundEdge="TRUE" startAngle="244" endAngle="296" direction="CLOCKWISE" />
+            <BoundingArc centerX="225" centerY="225" width="436" height="436" thickness="24"
+                isRoundEdge="TRUE" startAngle="241" endAngle="299" direction="CLOCKWISE" />
             <DefaultProviderPolicy
                 primaryProvider="com.google.android.apps.weather/com.google.android.wearable.weather.pixel.ui.complications.uv.UvComplicationService"
                 primaryProviderType="RANGED_VALUE"
@@ -549,8 +549,8 @@
         <ComplicationSlot x="0" y="0" width="450" height="450"
             slotId="16" name="slot_right_rim" displayName="slot_right_rim"
             supportedTypes="RANGED_VALUE EMPTY">
-            <BoundingArc centerX="225" centerY="225" width="416" height="416" thickness="28"
-                isRoundEdge="TRUE" startAngle="116" endAngle="64" direction="COUNTER_CLOCKWISE" />
+            <BoundingArc centerX="225" centerY="225" width="436" height="436" thickness="24"
+                isRoundEdge="TRUE" startAngle="119" endAngle="61" direction="COUNTER_CLOCKWISE" />
             <DefaultProviderPolicy
                 defaultSystemProvider="EMPTY"
                 defaultSystemProviderType="EMPTY" />

@@ -41,4 +41,30 @@ class VikunjaTaskClientTest {
         assertTrue(payload.title.endsWith("…"))
         assertEquals(longText, payload.description)
     }
+
+    @Test
+    fun buildTaskPayload_appendsSourceNoteIdMarkerAndReconcilesSearchJson() {
+        val shortWithId = VikunjaTaskClient.buildTaskPayload("Check valve pressure", noteId = "w_123")
+        assertEquals("Check valve pressure", shortWithId.title)
+        assertEquals("[stow_note_id:w_123]", shortWithId.description)
+
+        val searchUrl = VikunjaTaskClient.buildTasksSearchUrl(
+            "https://app.vikunja.cloud/",
+            12,
+            VikunjaTaskClient.noteIdMarker("w_123")
+        )
+        assertEquals(
+            "https://app.vikunja.cloud/api/v1/projects/12/tasks?s=%5Bstow_note_id%3Aw_123%5D",
+            searchUrl
+        )
+
+        val json = """
+            [
+              {"id": 10, "description": "Unrelated task [stow_note_id:w_999]"},
+              {"id": 42, "description": "Full transcript\n\n[stow_note_id:w_123]"}
+            ]
+        """.trimIndent()
+        assertEquals(42L, VikunjaTaskClient.findTaskIdInSearchJson(json, "w_123"))
+        assertNull(VikunjaTaskClient.findTaskIdInSearchJson(json, "w_missing"))
+    }
 }

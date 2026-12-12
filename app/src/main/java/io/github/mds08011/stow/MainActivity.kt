@@ -95,6 +95,17 @@ class MainActivity : AppCompatActivity() {
     private var isPolishing = false
     private var showingResult = false
 
+    // History browser state preserved across screen rotations.
+    private var historyDialog: AlertDialog? = null
+    private var historyBrowserOpen = false
+    private var historyQuery: String = ""
+    private var historyWatchOnly: Boolean = false
+    private var historySelectMode: Boolean = false
+    private val historySelectedIds = LinkedHashSet<String>()
+    private val historySearchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "stow-history-search")
+    }
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == RecordingService.BROADCAST_STATE) {
@@ -190,6 +201,7 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         val skipAutoPolish = intent.getBooleanExtra(RecordingService.EXTRA_SKIP_AUTO_POLISH, false)
+                        val alreadyCopied = intent.getBooleanExtra(RecordingService.EXTRA_ALREADY_COPIED, false)
                         if (!skipAutoPolish && isAutoPolishEnabled() && transcription.isNotBlank()) {
                             startPolish(transcription, autoTriggered = true)
                         } else {
@@ -197,7 +209,8 @@ class MainActivity : AppCompatActivity() {
                                 displayText = transcription,
                                 rawText = transcription,
                                 polishedText = null,
-                                saveHistory = true
+                                saveHistory = true,
+                                autoCopy = !alreadyCopied
                             )
                             Toast.makeText(
                                 this@MainActivity,
@@ -384,6 +397,11 @@ class MainActivity : AppCompatActivity() {
         outState.putString(STATE_ROUTE_LABEL, lastRouteLabel)
         lastDurationSeconds?.let { outState.putInt(STATE_DURATION, it) }
         lastRouteSampleRate?.let { outState.putInt(STATE_ROUTE_RATE, it) }
+        outState.putBoolean(STATE_HISTORY_OPEN, historyBrowserOpen || historyDialog?.isShowing == true)
+        outState.putString(STATE_HISTORY_QUERY, historyQuery)
+        outState.putBoolean(STATE_HISTORY_WATCH_ONLY, historyWatchOnly)
+        outState.putBoolean(STATE_HISTORY_SELECT_MODE, historySelectMode)
+        outState.putStringArrayList(STATE_HISTORY_SELECTED_IDS, ArrayList(historySelectedIds))
     }
 
     /** Re-enters the result screen after a rotation without re-copying or re-saving. */
@@ -415,6 +433,20 @@ class MainActivity : AppCompatActivity() {
         }
         // After showResultUi, which clears the status line.
         setStatus(state.getString(STATE_STATUS).orEmpty())
+
+        historyQuery = state.getString(STATE_HISTORY_QUERY).orEmpty()
+        historyWatchOnly = state.getBoolean(STATE_HISTORY_WATCH_ONLY, false)
+        historySelectMode = state.getBoolean(STATE_HISTORY_SELECT_MODE, false)
+        historySelectedIds.clear()
+        state.getStringArrayList(STATE_HISTORY_SELECTED_IDS)?.let { historySelectedIds.addAll(it) }
+        if (state.getBoolean(STATE_HISTORY_OPEN, false)) {
+            historyBrowserOpen = true
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed && historyDialog?.isShowing != true) {
+                    showHistoryBrowser(restoreState = true)
+                }
+            }
+        }
     }
 
     override fun onStart() {
@@ -441,6 +473,7 @@ class MainActivity : AppCompatActivity() {
         WearConfigSync.sync(this)
         WristBridgeService.syncState(this)
         WebhookDropClient.flushAsync(this)
+        WristReplyQueue.flushAsync(this)
     }
 
     /**
@@ -797,6 +830,7 @@ class MainActivity : AppCompatActivity() {
         val pendingId = sharedPreferences.getString(RecordingService.PREF_PENDING_RESULT_ID, null)
             ?: return
         val rawOnly = sharedPreferences.getBoolean(RecordingService.PREF_PENDING_RESULT_RAW_ONLY, false)
+        val alreadyCopied = sharedPreferences.getBoolean(RecordingService.PREF_PENDING_RESULT_COPIED, false)
         // Not while more uploads are landing. Every note in a run of retries sets this id
         // in turn, and showing one mid-run would start a polish, or accept edits, that the
         // run's last note then lands on top of. The id is left for the end of the run.
@@ -823,7 +857,8 @@ class MainActivity : AppCompatActivity() {
             rawText = entry.rawText,
             polishedText = entry.polishedText,
             saveHistory = false,
-            showingPolished = !entry.polishedText.isNullOrBlank()
+            showingPolished = !entry.polishedText.isNullOrBlank(),
+            autoCopy = !alreadyCopied
         )
         Toast.makeText(this, "Transcription ready — copied", Toast.LENGTH_SHORT).show()
     }
@@ -832,12 +867,16 @@ class MainActivity : AppCompatActivity() {
         sharedPreferences.edit()
             .remove(RecordingService.PREF_PENDING_RESULT_ID)
             .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
+            .remove(RecordingService.PREF_PENDING_RESULT_COPIED)
             .apply()
         (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
             .cancel(RecordingService.RESULT_NOTIFICATION_ID)
     }
 
     override fun onDestroy() {
+        historyDialog?.dismiss()
+        historyDialog = null
+        historySearchExecutor.shutdownNow()
         super.onDestroy()
         downloadReceiver?.let {
             try {
@@ -1512,7 +1551,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showHistoryBrowser() {
+    private fun showHistoryBrowser(restoreState: Boolean = false) {
+        if (!restoreState) {
+            historyQuery = ""
+            historyWatchOnly = false
+            historySelectMode = false
+            historySelectedIds.clear()
+        }
+        historyDialog?.dismiss()
+        historyBrowserOpen = true
+
         val density = resources.displayMetrics.density
         val pad = (16 * density).toInt()
         val padSmall = (8 * density).toInt()
@@ -1526,12 +1574,10 @@ class MainActivity : AppCompatActivity() {
         val chipFillActive = (accentInk and 0x00FFFFFF) or 0x24000000
         val chipStroke = (secondaryInk and 0x00FFFFFF) or 0x44000000
 
-        var watchOnly = false
-        var selectMode = false
-        var currentQuery = ""
-        val selectedIds = LinkedHashSet<String>()
-        var allEntries = TranscriptionHistory.getAll(this)
+        var allEntries: List<TranscriptionHistory.Entry> = emptyList()
         var currentRows: List<HistoryListFormatter.Row> = emptyList()
+        val queryGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+        var dismissed = false
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1543,6 +1589,10 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
             textSize = 16f
             minHeight = minTouch
+            if (historyQuery.isNotEmpty()) {
+                setText(historyQuery)
+                setSelection(historyQuery.length)
+            }
         }
         container.addView(searchInput)
 
@@ -1579,7 +1629,7 @@ class MainActivity : AppCompatActivity() {
                 marginEnd = padSmall
             })
             addView(chipWatch)
-            visibility = if (HistoryListFormatter.hasWatchEntries(allEntries)) View.VISIBLE else View.GONE
+            visibility = View.GONE
         }
         val spacer = View(this)
         val btnSelectMode = TextView(this).apply {
@@ -1638,9 +1688,9 @@ class MainActivity : AppCompatActivity() {
         var dialogRef: AlertDialog? = null
 
         fun updateSelectionBar() {
-            btnSelectMode.text = if (selectMode) "Cancel" else "Select"
-            btnCopySelected.visibility = if (selectMode) View.VISIBLE else View.GONE
-            val count = selectedIds.size
+            btnSelectMode.text = if (historySelectMode) "Cancel" else "Select"
+            btnCopySelected.visibility = if (historySelectMode) View.VISIBLE else View.GONE
+            val count = historySelectedIds.size
             btnCopySelected.text = if (count == 0) "Copy selected" else "Copy selected ($count)"
             btnCopySelected.isEnabled = count > 0
             btnCopySelected.alpha = if (count > 0) 1f else 0.45f
@@ -1737,9 +1787,9 @@ class MainActivity : AppCompatActivity() {
 
                         bodyView.text = HistoryListFormatter.previewText(entry)
                         metaView.text = HistoryListFormatter.formatMetaLine(entry)
-                        check.visibility = if (selectMode) View.VISIBLE else View.GONE
-                        check.isChecked = entry.id in selectedIds
-                        copyView.visibility = if (selectMode) View.GONE else View.VISIBLE
+                        check.visibility = if (historySelectMode) View.VISIBLE else View.GONE
+                        check.isChecked = entry.id in historySelectedIds
+                        copyView.visibility = if (historySelectMode) View.GONE else View.VISIBLE
                         copyView.setOnClickListener {
                             val text = entry.displayText()
                             if (text.isNotBlank()) {
@@ -1756,53 +1806,76 @@ class MainActivity : AppCompatActivity() {
         listView.adapter = adapter
 
         fun refreshList() {
-            allEntries = TranscriptionHistory.getAll(this)
-            val searched = TranscriptionHistory.search(this, currentQuery)
-            filterGroup.visibility = if (HistoryListFormatter.hasWatchEntries(allEntries)) View.VISIBLE else View.GONE
-            if (filterGroup.visibility != View.VISIBLE) watchOnly = false
-            styleChip(chipAll, !watchOnly)
-            styleChip(chipWatch, watchOnly)
+            val gen = queryGeneration.incrementAndGet()
+            val querySnapshot = historyQuery
+            val watchOnlySnapshot = historyWatchOnly
+            val appCtx = applicationContext
+            try {
+                historySearchExecutor.execute {
+                    // Load, filter, and group from one consistent snapshot off the UI thread.
+                    val snapshot = TranscriptionHistory.getAll(appCtx)
+                    val searched = TranscriptionHistory.filterEntries(snapshot, querySnapshot)
+                    val hasWatch = HistoryListFormatter.hasWatchEntries(snapshot)
+                    val effectiveWatchOnly = watchOnlySnapshot && hasWatch
+                    val rows = HistoryListFormatter.buildRows(searched, watchOnly = effectiveWatchOnly)
 
-            currentRows = HistoryListFormatter.buildRows(searched, watchOnly = watchOnly)
-            if (currentRows.isEmpty()) {
-                emptyView.visibility = View.VISIBLE
-                emptyView.text = when {
-                    currentQuery.isNotBlank() -> "No notes match \"$currentQuery\"."
-                    watchOnly -> "No watch notes yet."
-                    else -> "No notes yet. Record something to build history."
+                    runOnUiThread {
+                        if (dismissed || isFinishing || isDestroyed || queryGeneration.get() != gen) {
+                            return@runOnUiThread
+                        }
+                        allEntries = snapshot
+                        historyWatchOnly = effectiveWatchOnly
+                        val validIds = snapshot.mapTo(HashSet(snapshot.size)) { it.id }
+                        historySelectedIds.retainAll(validIds)
+
+                        filterGroup.visibility = if (hasWatch) View.VISIBLE else View.GONE
+                        styleChip(chipAll, !historyWatchOnly)
+                        styleChip(chipWatch, historyWatchOnly)
+
+                        currentRows = rows
+                        if (currentRows.isEmpty()) {
+                            emptyView.visibility = View.VISIBLE
+                            emptyView.text = when {
+                                querySnapshot.isNotBlank() -> "No notes match \"$querySnapshot\"."
+                                historyWatchOnly -> "No watch notes yet."
+                                else -> "No notes yet. Record something to build history."
+                            }
+                            listView.visibility = View.GONE
+                        } else {
+                            emptyView.visibility = View.GONE
+                            listView.visibility = View.VISIBLE
+                        }
+                        updateSelectionBar()
+                        adapter.notifyDataSetChanged()
+                    }
                 }
-                listView.visibility = View.GONE
-            } else {
-                emptyView.visibility = View.GONE
-                listView.visibility = View.VISIBLE
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
             }
-            updateSelectionBar()
-            adapter.notifyDataSetChanged()
         }
 
         chipAll.setOnClickListener {
-            if (watchOnly) {
-                watchOnly = false
+            if (historyWatchOnly) {
+                historyWatchOnly = false
                 refreshList()
             }
         }
         chipWatch.setOnClickListener {
-            if (!watchOnly) {
-                watchOnly = true
+            if (!historyWatchOnly) {
+                historyWatchOnly = true
                 refreshList()
             }
         }
         btnSelectMode.setOnClickListener {
-            selectMode = !selectMode
-            if (!selectMode) selectedIds.clear()
+            historySelectMode = !historySelectMode
+            if (!historySelectMode) historySelectedIds.clear()
             updateSelectionBar()
             adapter.notifyDataSetChanged()
         }
         btnCopySelected.setOnClickListener {
-            val combined = HistoryListFormatter.combineSelected(allEntries, selectedIds)
+            val combined = HistoryListFormatter.combineSelected(allEntries, historySelectedIds)
             if (combined.isNotBlank()) {
                 copyToClipboard(combined)
-                val count = selectedIds.size
+                val count = historySelectedIds.size
                 val msg = if (count == 1) "Copied 1 note" else "Copied $count notes"
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 dialogRef?.dismiss()
@@ -1819,8 +1892,8 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 pendingSearch?.let { searchHandler.removeCallbacks(it) }
                 val query = s?.toString().orEmpty()
+                historyQuery = query
                 val runnable = Runnable {
-                    currentQuery = query
                     refreshList()
                 }
                 pendingSearch = runnable
@@ -1843,16 +1916,25 @@ class MainActivity : AppCompatActivity() {
             }
             .create()
         dialogRef = dialog
+        historyDialog = dialog
 
         dialog.setOnDismissListener {
+            dismissed = true
+            queryGeneration.incrementAndGet()
             pendingSearch?.let { searchHandler.removeCallbacks(it) }
+            if (historyDialog === dialog) {
+                historyDialog = null
+                if (!isChangingConfigurations) {
+                    historyBrowserOpen = false
+                }
+            }
         }
 
         listView.setOnItemClickListener { _, _, position, _ ->
             val row = currentRows.getOrNull(position) as? HistoryListFormatter.Row.Note ?: return@setOnItemClickListener
-            if (selectMode) {
-                if (!selectedIds.add(row.entry.id)) {
-                    selectedIds.remove(row.entry.id)
+            if (historySelectMode) {
+                if (!historySelectedIds.add(row.entry.id)) {
+                    historySelectedIds.remove(row.entry.id)
                 }
                 updateSelectionBar()
                 adapter.notifyDataSetChanged()
@@ -2011,7 +2093,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     parentDialog.dismiss()
                     Toast.makeText(this, "Note deleted", Toast.LENGTH_SHORT).show()
-                    showHistoryBrowser()
+                    historySelectedIds.remove(entry.id)
+                    showHistoryBrowser(restoreState = true)
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -2845,5 +2928,10 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_STATUS = "statusText"
         private const val STATE_ROUTE_LABEL = "lastRouteLabel"
         private const val STATE_ROUTE_RATE = "lastRouteSampleRate"
+        private const val STATE_HISTORY_OPEN = "historyBrowserOpen"
+        private const val STATE_HISTORY_QUERY = "historyQuery"
+        private const val STATE_HISTORY_WATCH_ONLY = "historyWatchOnly"
+        private const val STATE_HISTORY_SELECT_MODE = "historySelectMode"
+        private const val STATE_HISTORY_SELECTED_IDS = "historySelectedIds"
     }
 }

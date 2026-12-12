@@ -60,7 +60,12 @@ object TranscriptionHistory {
          * The Whisper model that produced [rawText]. Null for entries predating 2.8.8,
          * all of which were turbo, and for text that never came from a recording.
          */
-        val model: String? = null
+        val model: String? = null,
+        /**
+         * Stable watch-originated note ID used to deduplicate replays across crashes
+         * and across Bluetooth + standalone LTE sync paths. Null for phone notes.
+         */
+        val sourceNoteId: String? = null
     ) {
 
         /** "Whisper turbo" or "Whisper large", or null when not recorded. */
@@ -153,12 +158,14 @@ object TranscriptionHistory {
         maxNoSpeechProb: Double? = null,
         maxCompressionRatio: Double? = null,
         audioPath: String? = null,
-        model: String? = null
+        model: String? = null,
+        sourceNoteId: String? = null
     ): Entry? {
         val raw = rawText.trim()
         if (raw.isBlank()) return null
         val polished = polishedText?.trim()?.takeIf { it.isNotEmpty() }
-        val entry = Entry(
+        val cleanSourceNoteId = sourceNoteId?.trim()?.takeIf { it.isNotEmpty() }
+        val candidate = Entry(
             id = UUID.randomUUID().toString(),
             timestampMillis = timestampMillis,
             durationSeconds = durationSeconds,
@@ -170,12 +177,39 @@ object TranscriptionHistory {
             maxNoSpeechProb = maxNoSpeechProb,
             maxCompressionRatio = maxCompressionRatio,
             audioPath = audioPath?.takeIf { it.isNotBlank() },
-            model = model?.takeIf { it.isNotBlank() }
+            model = model?.takeIf { it.isNotBlank() },
+            sourceNoteId = cleanSourceNoteId
         )
-        val entries = loadEntries(context).toMutableList()
-        entries.add(0, entry)
-        saveEntries(context, entries)
-        return entry
+        val existingEntries = loadEntries(context)
+        val (updatedEntries, resultEntry, inserted) = addOrReuseEntry(existingEntries, candidate)
+        if (inserted || !lastWriteSucceeded) {
+            saveEntries(context, updatedEntries)
+        }
+        return resultEntry
+    }
+
+    internal data class AddOrReuseResult(
+        val entries: List<Entry>,
+        val entry: Entry,
+        val inserted: Boolean
+    )
+
+    /**
+     * Pure dedup helper exposed for unit tests: when [candidate] carries a [Entry.sourceNoteId]
+     * that is already present in [entries], returns the existing entry without inserting a duplicate.
+     */
+    internal fun addOrReuseEntry(entries: List<Entry>, candidate: Entry): AddOrReuseResult {
+        val noteId = candidate.sourceNoteId?.takeIf { it.isNotBlank() }
+        if (noteId != null) {
+            val existing = entries.firstOrNull { it.sourceNoteId == noteId }
+            if (existing != null) {
+                return AddOrReuseResult(entries, existing, inserted = false)
+            }
+        }
+        val next = ArrayList<Entry>(entries.size + 1)
+        next.add(candidate)
+        next.addAll(entries)
+        return AddOrReuseResult(next, candidate, inserted = true)
     }
 
     @Synchronized
@@ -202,6 +236,12 @@ object TranscriptionHistory {
 
     fun getById(context: Context, id: String): Entry? =
         loadEntries(context).firstOrNull { it.id == id }
+
+    fun getBySourceNoteId(context: Context, sourceNoteId: String): Entry? {
+        val clean = sourceNoteId.trim()
+        if (clean.isEmpty()) return null
+        return loadEntries(context).firstOrNull { it.sourceNoteId == clean }
+    }
 
     fun search(context: Context, query: String): List<Entry> =
         filterEntries(loadEntries(context), query)
@@ -375,6 +415,7 @@ object TranscriptionHistory {
             entry.maxCompressionRatio?.let { put("maxCompressionRatio", it) }
             entry.audioPath?.let { put("audioPath", it) }
             entry.model?.let { put("model", it) }
+            entry.sourceNoteId?.let { put("sourceNoteId", it) }
         }
     }
 
@@ -409,7 +450,8 @@ object TranscriptionHistory {
                     } else {
                         obj.optString("audioPath").takeIf { it.isNotBlank() }
                     },
-                    model = if (obj.isNull("model")) null else obj.optString("model").takeIf { it.isNotBlank() }
+                    model = if (obj.isNull("model")) null else obj.optString("model").takeIf { it.isNotBlank() },
+                    sourceNoteId = if (obj.isNull("sourceNoteId")) null else obj.optString("sourceNoteId").takeIf { it.isNotBlank() }
                 )
             )
         }

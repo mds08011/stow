@@ -44,6 +44,12 @@ class WristBridgeService : Service() {
         private const val FOREGROUND_NOTIFICATION_ID = 201
         private const val BACKOFF_MIN_MS = 2_000L
         private const val BACKOFF_MAX_MS = 60_000L
+        /**
+         * Bounded SSE read timeout so half-open sockets after Doze/NAT drops are detected
+         * and reconnected cleanly (servers send `: keepalive` every <= 25 s).
+         */
+        internal const val SSE_READ_TIMEOUT_SECONDS = 75L
+        private const val PREF_LAST_EVENT_ID = "bridge_last_event_id"
 
         const val ACTION_START = "io.github.mds08011.stow.WRIST_BRIDGE_START"
         const val ACTION_STOP = "io.github.mds08011.stow.WRIST_BRIDGE_STOP"
@@ -192,7 +198,7 @@ class WristBridgeService : Service() {
     private val sseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS) // Long-lived SSE stream
+            .readTimeout(SSE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(true)
@@ -299,6 +305,10 @@ class WristBridgeService : Service() {
                 if (cfg.bearerToken.isNotBlank()) {
                     reqBuilder.header("Authorization", "Bearer ${cfg.bearerToken}")
                 }
+                val lastEventId = loadLastEventId()
+                if (lastEventId.isNotEmpty()) {
+                    reqBuilder.header("Last-Event-ID", lastEventId)
+                }
 
                 val call = sseClient.newCall(reqBuilder.build())
                 activeCall = call
@@ -312,12 +322,15 @@ class WristBridgeService : Service() {
                         }
                         backoffMs = BACKOFF_MIN_MS
                         updateStatus("Connected")
+                        // Flush any replies queued while offline or during Doze.
+                        WristReplyQueue.flushAsync(this)
                         val body = response.body ?: run {
                             shouldBackoff = true
                             return@use
                         }
                         val reader = BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8))
                         var eventType = "message"
+                        var eventId: String? = null
                         val dataLines = StringBuilder()
 
                         while (runningFlag.get()) {
@@ -325,13 +338,22 @@ class WristBridgeService : Service() {
                             when {
                                 line.isEmpty() -> {
                                     if (dataLines.isNotEmpty()) {
-                                        handleSseEvent(eventType, dataLines.toString().trim(), cfg.bridgeSseUrl)
+                                        handleSseEvent(eventType, eventId, dataLines.toString().trim(), cfg.bridgeSseUrl)
                                         dataLines.setLength(0)
+                                    } else if (!eventId.isNullOrBlank()) {
+                                        saveLastEventId(eventId)
                                     }
                                     eventType = "message"
+                                    eventId = null
                                 }
                                 line.startsWith(":") -> {
-                                    // SSE keepalive comment
+                                    // SSE keepalive comment resets readTimeout
+                                }
+                                line.startsWith("id:") -> {
+                                    val candidate = line.removePrefix("id:").trim()
+                                    if (!candidate.contains('\u0000')) {
+                                        eventId = candidate
+                                    }
                                 }
                                 line.startsWith("event:") -> {
                                     eventType = line.removePrefix("event:").trim()
@@ -368,15 +390,43 @@ class WristBridgeService : Service() {
         }
     }
 
-    private fun handleSseEvent(eventType: String, data: String, bridgeBaseUrl: String) {
-        if (eventType != "prompt" && eventType != "message") return
+    private fun handleSseEvent(eventType: String, eventId: String?, data: String, bridgeBaseUrl: String) {
+        val explicitId = eventId?.trim().orEmpty()
+        if (eventType != "prompt" && eventType != "message") {
+            if (explicitId.isNotEmpty()) saveLastEventId(explicitId)
+            return
+        }
         val prompt = WristBridgeProtocol.parsePromptEvent(data, bridgeBaseUrl) ?: return
+        val cursorId = explicitId.ifEmpty { prompt.id }
+        if (cursorId.isNotEmpty()) {
+            saveLastEventId(cursorId)
+        }
         if (prompt.expiresAtMillis > 0L && System.currentTimeMillis() > prompt.expiresAtMillis) {
             Log.i(TAG, "Ignoring already-expired wrist prompt ${prompt.id}")
             return
         }
+        if (WristReplyQueue.hasReplied(this, prompt.id)) {
+            Log.i(TAG, "Ignoring already-answered replayed wrist prompt ${prompt.id}")
+            return
+        }
         Log.i(TAG, "Received wrist prompt ${prompt.id}: ${prompt.title}")
         showPromptNotification(this, prompt)
+    }
+
+    private fun loadLastEventId(): String =
+        getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PREF_LAST_EVENT_ID, "")
+            .orEmpty()
+            .trim()
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun saveLastEventId(eventId: String) {
+        val clean = eventId.trim()
+        if (clean.isEmpty()) return
+        getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_LAST_EVENT_ID, clean.take(128))
+            .commit()
     }
 
     private fun updateStatus(status: String) {
@@ -434,6 +484,7 @@ class WristBridgeService : Service() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     synchronized(wakeSignal) { wakeSignal.notifyAll() }
+                    WristReplyQueue.flushAsync(this@WristBridgeService)
                 }
             }
             cm.registerDefaultNetworkCallback(cb)

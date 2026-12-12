@@ -45,6 +45,26 @@ class TranscriptionHistoryTest {
     }
 
     @Test
+    fun `sourceNoteId round-trips and deduplicates dual-transport replays`() {
+        val btEntry = entry(id = "bt-1", rawText = "Inspect vault lid", routeLabel = "Watch mic")
+            .copy(sourceNoteId = "w_shared_42")
+        val restored = TranscriptionHistory.parseJson(TranscriptionHistory.serializeEntries(listOf(btEntry)))
+        assertEquals("w_shared_42", restored.single().sourceNoteId)
+
+        val lteReplay = entry(id = "lte-2", rawText = "Inspect vault lid", routeLabel = "Watch mic (LTE/Wi-Fi)")
+            .copy(sourceNoteId = "w_shared_42")
+        val res = TranscriptionHistory.addOrReuseEntry(restored, lteReplay)
+        assertFalse(res.inserted)
+        assertEquals(1, res.entries.size)
+        assertEquals("bt-1", res.entry.id)
+
+        val distinct = entry(id = "phone-3", rawText = "Separate phone note")
+        val res2 = TranscriptionHistory.addOrReuseEntry(res.entries, distinct)
+        assertTrue(res2.inserted)
+        assertEquals(2, res2.entries.size)
+    }
+
+    @Test
     fun `round trip preserves null duration and null polished text`() {
         val original = listOf(entry(durationSeconds = null, polishedText = null))
 

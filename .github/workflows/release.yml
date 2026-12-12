@@ -103,6 +103,7 @@ jobs:
         with:
           generate_release_notes: true
           tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             app/build/outputs/apk/release/stow-app-${{ steps.ver.outputs.tag }}.apk
             wear/build/outputs/apk/release/stow-wear-${{ steps.ver.outputs.tag }}.apk

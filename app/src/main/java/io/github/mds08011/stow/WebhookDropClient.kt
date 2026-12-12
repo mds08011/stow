@@ -53,9 +53,14 @@ object WebhookDropClient {
     }
 
     /**
-     * Enqueues a watch transcript for webhook drop and/or phone-side Vikunja task creation if
-     * configured, then triggers an asynchronous flush. No-op if neither target is configured.
+     * Durably enqueues a watch transcript for webhook drop and/or phone-side Vikunja task
+     * creation if configured, using synchronous [android.content.SharedPreferences.Editor.commit]
+     * so callers can safely acknowledge watch receipt only after persistence succeeds.
+     *
+     * Returns `true` when no destination is configured or persistence succeeded; `false` if
+     * disk commit failed.
      */
+    @android.annotation.SuppressLint("ApplySharedPref")
     fun enqueueWatchTranscript(
         context: Context,
         noteId: String,
@@ -65,8 +70,10 @@ object WebhookDropClient {
         route: String,
         model: String,
         target: String = WearProtocol.TARGET_NOTE,
-        taskCreatedOnWatch: Boolean = false
-    ) {
+        taskCreatedOnWatch: Boolean = false,
+        flushImmediately: Boolean = true,
+        preserveExisting: Boolean = false
+    ): Boolean {
         val appContext = context.applicationContext
         val cfg = BridgeConfig.load(appContext)
         val cleanTarget = WearProtocol.sanitizeTarget(target)
@@ -74,8 +81,8 @@ object WebhookDropClient {
         val needVikunja = cleanTarget == WearProtocol.TARGET_TASK &&
             !taskCreatedOnWatch &&
             cfg.vikunjaConfig != null
-        if (!needWebhook && !needVikunja) return
-        if (text.isBlank()) return
+        if (!needWebhook && !needVikunja) return true
+        if (text.isBlank()) return true
 
         val item = WebhookDropQueue.Item(
             noteId = WearProtocol.sanitizeId(noteId),
@@ -90,13 +97,20 @@ object WebhookDropClient {
             vikunjaPending = needVikunja
         )
 
-        synchronized(lock) {
+        val committed = synchronized(lock) {
             val p = prefs(appContext)
             val current = WebhookDropQueue.parse(p.getString(PREF_QUEUE_JSON, null))
-            val next = WebhookDropQueue.enqueue(current, item)
-            p.edit().putString(PREF_QUEUE_JSON, WebhookDropQueue.serialize(next)).apply()
+            val next = if (preserveExisting) {
+                WebhookDropQueue.enqueueIfAbsent(current, item)
+            } else {
+                WebhookDropQueue.enqueue(current, item)
+            }
+            p.edit().putString(PREF_QUEUE_JSON, WebhookDropQueue.serialize(next)).commit()
         }
-        flushAsync(appContext)
+        if (committed && flushImmediately) {
+            flushAsync(appContext)
+        }
+        return committed
     }
 
     fun flushAsync(context: Context, onFinished: ((remaining: Int) -> Unit)? = null) {
@@ -123,15 +137,42 @@ object WebhookDropClient {
                 if (vk == null) {
                     updated = updated.copy(vikunjaPending = false)
                 } else {
-                    when (val res = VikunjaTaskClient.createTask(vk, updated.text)) {
+                    // Always reconcile by source note ID before creating so neither a lost
+                    // phone/watch response nor a watch restart across BT->LTE creates a duplicate.
+                    val shouldReconcile = updated.noteId.isNotBlank()
+                    if (!updated.vikunjaAttempted) {
+                        updated = updated.copy(vikunjaAttempted = true)
+                        persistItemUpdate(appContext, updated)
+                    }
+                    when (
+                        val res = VikunjaTaskClient.createTask(
+                            config = vk,
+                            transcript = updated.text,
+                            noteId = updated.noteId,
+                            reconcileBeforeCreate = shouldReconcile
+                        )
+                    ) {
                         is VikunjaTaskClient.Result.Created -> {
-                            Log.i(TAG, "Created Vikunja task ${res.taskId ?: ""} for ${updated.noteId}")
-                            updated = updated.copy(vikunjaPending = false)
+                            Log.i(
+                                TAG,
+                                "Vikunja task ${res.taskId ?: ""} ready for ${updated.noteId}" +
+                                    if (res.deduplicated) " (reconciled existing)" else ""
+                            )
+                            updated = updated.copy(
+                                vikunjaPending = false,
+                                taskCreatedOnPhone = true,
+                                vikunjaTaskId = res.taskId
+                            )
                         }
                         is VikunjaTaskClient.Result.Failed -> {
                             Log.w(TAG, "Vikunja task drop failed for ${updated.noteId}: ${res.message}")
                             if (!res.retryable) {
                                 updated = updated.copy(vikunjaPending = false)
+                            } else {
+                                // Phone owns task creation for this note; pause queue draining
+                                // so FIFO order is preserved and the receiver never races us.
+                                persistItemUpdate(appContext, updated)
+                                return@synchronized pendingCount(appContext)
                             }
                         }
                     }
@@ -166,12 +207,13 @@ object WebhookDropClient {
         pendingCount(appContext)
     }
 
+    @android.annotation.SuppressLint("ApplySharedPref")
     private fun persistItemUpdate(context: Context, updated: WebhookDropQueue.Item) {
         synchronized(lock) {
             val p = prefs(context)
             val current = WebhookDropQueue.parse(p.getString(PREF_QUEUE_JSON, null))
             val next = WebhookDropQueue.updateOrRemove(current, updated)
-            p.edit().putString(PREF_QUEUE_JSON, WebhookDropQueue.serialize(next)).apply()
+            p.edit().putString(PREF_QUEUE_JSON, WebhookDropQueue.serialize(next)).commit()
         }
     }
 

@@ -66,6 +66,8 @@ class RecordingService : Service() {
         const val EXTRA_WATCH_RECORDED_AT = "EXTRA_WATCH_RECORDED_AT"
         /** Watch dictations stay raw-only even when Phone Stow has auto-polish enabled. */
         const val EXTRA_SKIP_AUTO_POLISH = "EXTRA_SKIP_AUTO_POLISH"
+        /** True when the service already wrote this note to the clipboard on the main thread. */
+        const val EXTRA_ALREADY_COPIED = "EXTRA_ALREADY_COPIED"
         
         const val BROADCAST_STATE = "io.github.mds08011.stow.STATE_UPDATE"
         const val EXTRA_STATE = "EXTRA_STATE"
@@ -83,6 +85,8 @@ class RecordingService : Service() {
         const val PREF_PENDING_RESULT_ID = "pending_result_id"
         /** True when the pending result came from Stow Wear and must stay raw-only. */
         const val PREF_PENDING_RESULT_RAW_ONLY = "pending_result_raw_only"
+        /** True when the service already copied the pending result to the clipboard. */
+        const val PREF_PENDING_RESULT_COPIED = "pending_result_copied"
         /** MainActivity keeps this current so the service knows whether to notify. */
         const val PREF_UI_VISIBLE = "ui_visible"
         /**
@@ -349,12 +353,33 @@ class RecordingService : Service() {
         internal fun isWatchAudioFile(path: String): Boolean =
             File(path).name.startsWith(WATCH_FILE_PREFIX)
 
-        /** Watch dictations stay raw-only and auto-copy in background; skip service copy when phone UI will copy once on STATE_SUCCESS. */
+        internal fun extractWatchNoteId(path: String): String? {
+            val name = File(path).name
+            if (!name.startsWith(WATCH_FILE_PREFIX) || !name.endsWith(AUDIO_FILE_SUFFIX)) return null
+            return name
+                .removePrefix(WATCH_FILE_PREFIX)
+                .removeSuffix(AUDIO_FILE_SUFFIX)
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }
+
+        /**
+         * Single-owner main-thread clipboard rule.
+         * Never copies while a new recording is active. Watch notes are always copied by the
+         * service on the main thread strictly before sending STATUS_DONE (with [EXTRA_ALREADY_COPIED]
+         * passed to the UI to prevent double copies). Phone notes copy in the service unless
+         * deferred for auto-polish or running in quiet retry mode.
+         */
         internal fun shouldCopyToClipboard(
             deferClipboard: Boolean,
             isWatchNote: Boolean,
-            uiVisible: Boolean = false
-        ): Boolean = (!deferClipboard || isWatchNote) && !(isWatchNote && uiVisible)
+            isRecordingNow: Boolean = false,
+            quietRunNow: Boolean = false
+        ): Boolean {
+            if (isRecordingNow) return false
+            if (isWatchNote) return true
+            return !quietRunNow && !deferClipboard
+        }
 
         /**
          * Hands a completed recording received from Stow Wear into [RecordingService].
@@ -666,6 +691,7 @@ class RecordingService : Service() {
         prefs().edit()
             .remove(PREF_PENDING_RESULT_ID)
             .remove(PREF_PENDING_RESULT_RAW_ONLY)
+            .remove(PREF_PENDING_RESULT_COPIED)
             .apply()
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .cancel(RESULT_NOTIFICATION_ID)
@@ -1328,7 +1354,6 @@ class RecordingService : Service() {
         }
 
         val joined = synchronized(chainLock) {
-            quietRun = false
             if (uploadInFlight) {
                 val item = UploadQueue.Item(
                     path = file.absolutePath,
@@ -1343,6 +1368,7 @@ class RecordingService : Service() {
                 retryRun.add(item)
                 true
             } else {
+                quietRun = false
                 uploadInFlight = true
                 retryRun.clear()
                 runSuccesses = 0
@@ -1548,6 +1574,8 @@ class RecordingService : Service() {
                         null
                     }
                     val originForTimestamp = watchOrigins[file.absolutePath]
+                    val sourceWatchNoteId = originForTimestamp?.noteId?.takeIf { it.isNotBlank() }
+                        ?: extractWatchNoteId(file.absolutePath)
                     val capturedAt = originForTimestamp?.recordedAtMillis?.takeIf { it > 0L }
                         ?: System.currentTimeMillis()
                     entry = TranscriptionHistory.add(
@@ -1562,7 +1590,8 @@ class RecordingService : Service() {
                         maxNoSpeechProb = parsed.maxNoSpeechProb,
                         maxCompressionRatio = parsed.maxCompressionRatio,
                         audioPath = file.absolutePath,
-                        model = chosen
+                        model = chosen,
+                        sourceNoteId = sourceWatchNoteId
                     )
                 } catch (e: Exception) {
                     // Nothing was saved, so the recording goes back in the queue.
@@ -1571,18 +1600,21 @@ class RecordingService : Service() {
                 }
                 val text = parsed.text
                 val watchOrigin = watchOrigins.remove(file.absolutePath)
+                val effectiveWatchNoteId = watchOrigin?.noteId?.takeIf { it.isNotBlank() }
+                    ?: extractWatchNoteId(file.absolutePath)
                 val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
                 if (isWatchNote) {
                     WebhookDropClient.enqueueWatchTranscript(
                         context = this@RecordingService,
-                        noteId = watchOrigin?.noteId ?: entry?.id ?: file.nameWithoutExtension,
+                        noteId = effectiveWatchNoteId ?: entry?.id ?: file.nameWithoutExtension,
                         text = text,
                         recordedAtMillis = entry?.timestampMillis ?: System.currentTimeMillis(),
                         durationSeconds = durationSeconds,
                         route = WearProtocol.WATCH_ROUTE_LABEL,
                         model = chosen,
                         target = watchOrigin?.target ?: WearProtocol.TARGET_NOTE,
-                        taskCreatedOnWatch = false
+                        taskCreatedOnWatch = false,
+                        preserveExisting = true
                     )
                 }
 
@@ -1596,15 +1628,6 @@ class RecordingService : Service() {
                     // Keep this recording explicitly: it is the one the note points at.
                     cleanupAudioCache(keepPath = file.absolutePath)
                     if (entry != null) {
-                        // A quiet run's notes are not handed to the screen: they wait in
-                        // History. Read again for the last note, which may have been
-                        // joined by a recording since.
-                        if (!quietRun) {
-                            prefs().edit()
-                                .putString(PREF_PENDING_RESULT_ID, entry.id)
-                                .putBoolean(PREF_PENDING_RESULT_RAW_ONLY, isWatchNote)
-                                .apply()
-                        }
                         storeRawResponse(entry.id, responseBody)
                         android.util.Log.i(
                             TAG,
@@ -1625,40 +1648,7 @@ class RecordingService : Service() {
                 }
                 runSuccesses++
 
-                // Copy each watch note to the phone clipboard strictly BEFORE signaling
-                // STATUS_DONE back to the watch, so the wrist haptic never beats the
-                // clipboard even when multiple watch dictations are queued back-to-back.
-                var copiedWatchOnMain = false
-                if (isWatchNote) {
-                    val shouldNotifyWatch = watchOrigin != null && watchOrigin.nodeId.isNotBlank()
-                    val copyNow = !quietRun && !isRecording && text.isNotBlank() &&
-                        shouldCopyToClipboard(
-                            deferClipboard,
-                            isWatchNote = true,
-                            uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
-                        )
-                    if (copyNow) {
-                        copiedWatchOnMain = true
-                    }
-                    onMain {
-                        if (copyNow) {
-                            try {
-                                copyToClipboard(text)
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                            }
-                        }
-                        if (shouldNotifyWatch && watchOrigin != null) {
-                            WearStatusSender.send(
-                                this@RecordingService,
-                                watchOrigin.nodeId,
-                                watchOrigin.noteId,
-                                WearProtocol.STATUS_DONE,
-                                WearProtocol.previewSnippet(text)
-                            )
-                        }
-                    }
-                }
+                val shouldNotifyWatch = isWatchNote && watchOrigin != null && watchOrigin.nodeId.isNotBlank()
 
                 // More waiting in the same run: move straight on. The screen hears about
                 // the last note only. Taking the next one and declaring the run over
@@ -1673,26 +1663,85 @@ class RecordingService : Service() {
                     candidate
                 }
                 if (next != null) {
+                    // Mid-chain watch note: evaluate live recording state on the main thread,
+                    // copy strictly before STATUS_DONE, and chain immediately to the next upload.
+                    if (isWatchNote) {
+                        onMain {
+                            if (text.isNotBlank() &&
+                                shouldCopyToClipboard(
+                                    deferClipboard = deferClipboard,
+                                    isWatchNote = true,
+                                    isRecordingNow = isRecording,
+                                    quietRunNow = quietRun
+                                )
+                            ) {
+                                tryCopyToClipboard(text)
+                            }
+                            if (shouldNotifyWatch && watchOrigin != null) {
+                                WearStatusSender.send(
+                                    this@RecordingService,
+                                    watchOrigin.nodeId,
+                                    watchOrigin.noteId,
+                                    WearProtocol.STATUS_DONE,
+                                    WearProtocol.previewSnippet(text)
+                                )
+                            }
+                        }
+                    }
                     sendAudioToGroq(File(next.path), next.durationSeconds)
                     return
                 }
                 releaseUploadWakeLock()
 
-                // The run is over, and uploadInFlight is already false. The rest happens
-                // on the main thread, for the same reason as in failUpload.
+                // The run is over, and uploadInFlight is already false. Decide clipboard
+                // ownership, pending-result state, STATUS_DONE, and UI broadcast in one
+                // main-thread pass so recording/visibility transitions cannot race them.
                 val landed = runSuccesses
                 onMain {
                     settleLiveState()
                     if (isRecording || uploadInFlight) {
                         // A newer recording, or its upload, has the screen. This note is
-                        // in History. It is counted into the next result's message, and
-                        // the notification says so now.
+                        // in History. Never clobber clipboard while recording is active,
+                        // but still copy a completed watch note if only another upload started.
                         landedUnseen += landed
+                        if (!isRecording && isWatchNote && text.isNotBlank()) {
+                            tryCopyToClipboard(text)
+                        }
                         if (entry != null) showResultReadyNotification(text, entry.id)
+                        if (shouldNotifyWatch && watchOrigin != null) {
+                            WearStatusSender.send(
+                                this@RecordingService,
+                                watchOrigin.nodeId,
+                                watchOrigin.noteId,
+                                WearProtocol.STATUS_DONE,
+                                WearProtocol.previewSnippet(text)
+                            )
+                        }
                     } else if (quietRun) {
                         quietRun = false
                         val batch = landed + landedUnseen
                         landedUnseen = 0
+                        if (isWatchNote) {
+                            if (text.isNotBlank() &&
+                                shouldCopyToClipboard(
+                                    deferClipboard = deferClipboard,
+                                    isWatchNote = true,
+                                    isRecordingNow = false,
+                                    quietRunNow = true
+                                )
+                            ) {
+                                tryCopyToClipboard(text)
+                            }
+                            if (shouldNotifyWatch && watchOrigin != null) {
+                                WearStatusSender.send(
+                                    this@RecordingService,
+                                    watchOrigin.nodeId,
+                                    watchOrigin.noteId,
+                                    WearProtocol.STATUS_DONE,
+                                    WearProtocol.previewSnippet(text)
+                                )
+                            }
+                        }
                         sendQuietDone(failed = false, count = batch)
                         // Away from the screen, the note is the only sign it was sent.
                         // Tapping it opens Stow as it was, with the note in History.
@@ -1703,14 +1752,38 @@ class RecordingService : Service() {
                         val batch = landed + landedUnseen
                         landedUnseen = 0
                         val uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
-                        try {
-                            if (!copiedWatchOnMain && text.isNotBlank() &&
-                                shouldCopyToClipboard(deferClipboard, isWatchNote, uiVisible)
-                            ) {
-                                copyToClipboard(text)
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
+                        val copied = if (text.isNotBlank() &&
+                            shouldCopyToClipboard(
+                                deferClipboard = deferClipboard,
+                                isWatchNote = isWatchNote,
+                                isRecordingNow = false,
+                                quietRunNow = false
+                            )
+                        ) {
+                            tryCopyToClipboard(text)
+                        } else {
+                            false
+                        }
+
+                        if (entry != null) {
+                            // Only trust service copy to suppress consumePendingResult() when
+                            // Stow was visible; background setPrimaryClip may be silently ignored
+                            // on stricter Android builds, so foreground open refreshes clipboard.
+                            prefs().edit()
+                                .putString(PREF_PENDING_RESULT_ID, entry.id)
+                                .putBoolean(PREF_PENDING_RESULT_RAW_ONLY, isWatchNote)
+                                .putBoolean(PREF_PENDING_RESULT_COPIED, copied && uiVisible)
+                                .apply()
+                        }
+
+                        if (shouldNotifyWatch && watchOrigin != null) {
+                            WearStatusSender.send(
+                                this@RecordingService,
+                                watchOrigin.nodeId,
+                                watchOrigin.noteId,
+                                WearProtocol.STATUS_DONE,
+                                WearProtocol.previewSnippet(text)
+                            )
                         }
 
                         broadcastState(
@@ -1720,7 +1793,8 @@ class RecordingService : Service() {
                             durationSeconds,
                             entry?.id,
                             batchCount = batch,
-                            skipAutoPolish = isWatchNote
+                            skipAutoPolish = isWatchNote,
+                            alreadyCopied = copied
                         )
 
                         // Keep the notification with one-tap Copy as a fallback whenever
@@ -1753,7 +1827,8 @@ class RecordingService : Service() {
         durationSeconds: Int = -1,
         entryId: String? = null,
         batchCount: Int = 0,
-        skipAutoPolish: Boolean = false
+        skipAutoPolish: Boolean = false,
+        alreadyCopied: Boolean = false
     ) {
         // An error or a success changes what the service is doing, so the live state is
         // worked out again here, before the broadcast, and not at each exit.
@@ -1783,6 +1858,9 @@ class RecordingService : Service() {
             }
             if (skipAutoPolish) {
                 putExtra(EXTRA_SKIP_AUTO_POLISH, true)
+            }
+            if (alreadyCopied) {
+                putExtra(EXTRA_ALREADY_COPIED, true)
             }
         }
         sendBroadcast(intent)
@@ -1857,6 +1935,16 @@ class RecordingService : Service() {
         // Capability-based rather than transport-based so VPN-only active networks
         // (Tailscale, WireGuard, corporate VPNs) are not misreported as offline.
         return activeNetwork.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun tryCopyToClipboard(text: String): Boolean {
+        return try {
+            copyToClipboard(text)
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        }
     }
 
     private fun copyToClipboard(text: String) {

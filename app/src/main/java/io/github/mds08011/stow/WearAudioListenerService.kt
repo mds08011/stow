@@ -31,6 +31,22 @@ import java.util.concurrent.TimeUnit
  */
 class WearAudioListenerService : WearableListenerService() {
 
+    internal enum class StandaloneCommitOutcome {
+        DUPLICATE_ACKED,
+        EMPTY_ACKED,
+        COMMITTED_AND_ACKED,
+        ABORTED_HISTORY_FLUSH,
+        ABORTED_DROP_COMMIT,
+        ABORTED_SEEN_ID_COMMIT
+    }
+
+    internal data class StandaloneUiDecision(
+        val shouldCopy: Boolean,
+        val shouldUpdatePendingResult: Boolean,
+        val shouldBroadcastSuccess: Boolean,
+        val shouldNotify: Boolean
+    )
+
     companion object {
         private const val TAG = "StowWearListener"
         private const val PREF_RECENT_AUDIO_IDS = "recent_watch_audio_ids"
@@ -50,9 +66,83 @@ class WearAudioListenerService : WearableListenerService() {
             val combined = existing + noteId
             return combined.takeLast(maxSize).joinToString(",")
         }
+
+        /**
+         * Pure crash-safe commit sequence for standalone watch transcripts, exposed for unit tests.
+         * Guarantees History, pending drop destinations, and the seen-ID marker are all durably
+         * persisted BEFORE acknowledging [WearProtocol.STATUS_SYNCED] to the watch.
+         */
+        internal fun commitStandaloneTranscript(
+            isDuplicate: () -> Boolean,
+            upsertHistory: () -> String?,
+            flushHistory: () -> Boolean,
+            commitPendingDrops: (entryId: String) -> Boolean,
+            commitSeenId: () -> Boolean,
+            sendSyncedAck: () -> Unit,
+            triggerDropFlush: () -> Unit,
+            onCommitted: (entryId: String) -> Unit
+        ): StandaloneCommitOutcome {
+            if (isDuplicate()) {
+                sendSyncedAck()
+                triggerDropFlush()
+                return StandaloneCommitOutcome.DUPLICATE_ACKED
+            }
+
+            val entryId = upsertHistory()
+            if (entryId == null) {
+                if (!commitSeenId()) {
+                    return StandaloneCommitOutcome.ABORTED_SEEN_ID_COMMIT
+                }
+                sendSyncedAck()
+                return StandaloneCommitOutcome.EMPTY_ACKED
+            }
+
+            if (!flushHistory()) {
+                return StandaloneCommitOutcome.ABORTED_HISTORY_FLUSH
+            }
+
+            if (!commitPendingDrops(entryId)) {
+                return StandaloneCommitOutcome.ABORTED_DROP_COMMIT
+            }
+
+            if (!commitSeenId()) {
+                return StandaloneCommitOutcome.ABORTED_SEEN_ID_COMMIT
+            }
+
+            sendSyncedAck()
+            triggerDropFlush()
+            onCommitted(entryId)
+            return StandaloneCommitOutcome.COMMITTED_AND_ACKED
+        }
+
+        /**
+         * Pure main-thread clipboard & UI dispatch decision for standalone watch sync.
+         * Evaluated on the main thread against live recording/upload state so a phone recording
+         * that started in the interim is never clobbered and the UI never double-copies.
+         */
+        internal fun decideStandaloneUiAction(
+            phoneBusy: Boolean,
+            uiVisible: Boolean,
+            textNotBlank: Boolean
+        ): StandaloneUiDecision = if (phoneBusy) {
+            StandaloneUiDecision(
+                shouldCopy = false,
+                shouldUpdatePendingResult = false,
+                shouldBroadcastSuccess = false,
+                shouldNotify = true
+            )
+        } else {
+            StandaloneUiDecision(
+                shouldCopy = textNotBlank,
+                shouldUpdatePendingResult = true,
+                shouldBroadcastSuccess = uiVisible,
+                shouldNotify = !uiVisible
+            )
+        }
     }
 
     override fun onMessageReceived(messageEvent: MessageEvent) {
+        WearStatusSender.flushPending(applicationContext)
         if (messageEvent.path != WearProtocol.TRANSCRIPT_MESSAGE_PATH) return
         val transcript = WearProtocol.decodeTranscript(messageEvent.data) ?: return
         handleStandaloneTranscript(transcript, messageEvent.sourceNodeId)
@@ -65,94 +155,144 @@ class WearAudioListenerService : WearableListenerService() {
     ) {
         val appContext = applicationContext
         val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+        var resolvedTimestamp = transcript.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+        var existedBeforeSync = false
 
-        if (isDuplicateNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)) {
-            Log.i(TAG, "Ignoring duplicate standalone watch transcript ${transcript.noteId}")
-            WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
-            return
-        }
-
-        val entry = TranscriptionHistory.add(
-            context = appContext,
-            rawText = transcript.rawText,
-            polishedText = null,
-            durationSeconds = transcript.durationSeconds,
-            timestampMillis = transcript.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
-            routeLabel = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
-            routeSampleRate = WearProtocol.CAPTURE_SAMPLE_RATE,
-            avgLogprob = transcript.avgLogprob,
-            maxNoSpeechProb = transcript.maxNoSpeechProb,
-            maxCompressionRatio = transcript.maxCompressionRatio,
-            audioPath = null,
-            model = transcript.model.ifBlank { null }
-        ) ?: run {
-            WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
-            return
-        }
-        if (!TranscriptionHistory.flush()) {
-            Log.e(TAG, "History disk flush failed for standalone note ${transcript.noteId}; withholding SYNCED ACK")
-            return
-        }
-
-        val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)
-        prefs.edit().putString(PREF_RECENT_TRANSCRIPT_IDS, updatedIds).commit()
-
-        WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
-        WearConfigSync.sync(appContext)
-        WebhookDropClient.enqueueWatchTranscript(
-            context = appContext,
-            noteId = transcript.noteId,
-            text = transcript.rawText,
-            recordedAtMillis = entry.timestampMillis,
-            durationSeconds = transcript.durationSeconds,
-            route = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
-            model = transcript.model,
-            target = transcript.target,
-            taskCreatedOnWatch = transcript.taskCreatedOnWatch
+        val outcome = commitStandaloneTranscript(
+            isDuplicate = {
+                isDuplicateNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)
+            },
+            upsertHistory = {
+                existedBeforeSync = TranscriptionHistory.getBySourceNoteId(appContext, transcript.noteId) != null
+                val entry = TranscriptionHistory.add(
+                    context = appContext,
+                    rawText = transcript.rawText,
+                    polishedText = null,
+                    durationSeconds = transcript.durationSeconds,
+                    timestampMillis = resolvedTimestamp,
+                    routeLabel = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
+                    routeSampleRate = WearProtocol.CAPTURE_SAMPLE_RATE,
+                    avgLogprob = transcript.avgLogprob,
+                    maxNoSpeechProb = transcript.maxNoSpeechProb,
+                    maxCompressionRatio = transcript.maxCompressionRatio,
+                    audioPath = null,
+                    model = transcript.model.ifBlank { null },
+                    sourceNoteId = transcript.noteId
+                )
+                if (entry != null) {
+                    resolvedTimestamp = entry.timestampMillis
+                }
+                entry?.id
+            },
+            flushHistory = { TranscriptionHistory.flush() },
+            commitPendingDrops = {
+                WebhookDropClient.enqueueWatchTranscript(
+                    context = appContext,
+                    noteId = transcript.noteId,
+                    text = transcript.rawText,
+                    recordedAtMillis = resolvedTimestamp,
+                    durationSeconds = transcript.durationSeconds,
+                    route = WearProtocol.WATCH_STANDALONE_ROUTE_LABEL,
+                    model = transcript.model,
+                    target = transcript.target,
+                    taskCreatedOnWatch = transcript.taskCreatedOnWatch,
+                    flushImmediately = false,
+                    preserveExisting = true
+                )
+            },
+            commitSeenId = {
+                val updatedIds = recordNoteId(prefs.getString(PREF_RECENT_TRANSCRIPT_IDS, null), transcript.noteId)
+                prefs.edit().putString(PREF_RECENT_TRANSCRIPT_IDS, updatedIds).commit()
+            },
+            sendSyncedAck = {
+                WearStatusSender.send(appContext, nodeId, transcript.noteId, WearProtocol.STATUS_SYNCED)
+            },
+            triggerDropFlush = {
+                WebhookDropClient.flushAsync(appContext)
+            },
+            onCommitted = { entryId ->
+                WearConfigSync.sync(appContext)
+                Log.i(TAG, "Synced standalone watch note ${transcript.noteId} into History ($entryId)")
+                if (!existedBeforeSync) {
+                    dispatchStandaloneToMain(appContext, transcript, entryId)
+                }
+            }
         )
-        Log.i(TAG, "Synced standalone watch note ${transcript.noteId} into History (${entry.id})")
 
-        val phoneBusy = RecordingService.liveState != RecordingService.LIVE_IDLE || RecordingService.uploadInFlight
-        val uiVisible = prefs.getBoolean(RecordingService.PREF_UI_VISIBLE, false)
-
-        if (!phoneBusy) {
-            prefs.edit()
-                .putString(RecordingService.PREF_PENDING_RESULT_ID, entry.id)
-                .putBoolean(RecordingService.PREF_PENDING_RESULT_RAW_ONLY, true)
-                .apply()
-        }
-
-        if (uiVisible && !phoneBusy) {
-            val broadcast = Intent(RecordingService.BROADCAST_STATE).apply {
-                setPackage(appContext.packageName)
-                putExtra(RecordingService.EXTRA_STATE, RecordingService.STATE_SUCCESS)
-                putExtra(RecordingService.EXTRA_TEXT, transcript.rawText)
-                putExtra(RecordingService.EXTRA_DURATION, transcript.durationSeconds)
-                putExtra(RecordingService.EXTRA_ENTRY_ID, entry.id)
-                putExtra(RecordingService.EXTRA_SKIP_AUTO_POLISH, true)
-            }
-            appContext.sendBroadcast(broadcast)
-        } else {
-            if (!phoneBusy && transcript.rawText.isNotBlank()) {
-                copyToClipboardAsync(appContext, transcript.rawText)
-            }
-            RecordingService.showResultReadyNotification(appContext, transcript.rawText, entry.id)
+        when (outcome) {
+            StandaloneCommitOutcome.DUPLICATE_ACKED ->
+                Log.i(TAG, "Ignoring duplicate standalone watch transcript ${transcript.noteId}")
+            StandaloneCommitOutcome.ABORTED_HISTORY_FLUSH ->
+                Log.e(TAG, "History disk flush failed for standalone note ${transcript.noteId}; withholding SYNCED ACK")
+            StandaloneCommitOutcome.ABORTED_DROP_COMMIT ->
+                Log.e(TAG, "Drop queue commit failed for standalone note ${transcript.noteId}; withholding SYNCED ACK")
+            StandaloneCommitOutcome.ABORTED_SEEN_ID_COMMIT ->
+                Log.e(TAG, "Seen-ID commit failed for standalone note ${transcript.noteId}; withholding SYNCED ACK")
+            else -> Unit
         }
     }
 
-    private fun copyToClipboardAsync(context: Context, text: String) {
+    private fun dispatchStandaloneToMain(
+        appContext: Context,
+        transcript: WearProtocol.CompletedTranscript,
+        entryId: String
+    ) {
         Handler(Looper.getMainLooper()).post {
-            try {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Transcription", text))
-            } catch (e: Exception) {
-                Log.w(TAG, "Background clipboard copy failed; notification Copy fallback stays available", e)
+            val prefs = appContext.getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
+            val phoneBusy = RecordingService.liveState != RecordingService.LIVE_IDLE || RecordingService.uploadInFlight
+            val uiVisible = prefs.getBoolean(RecordingService.PREF_UI_VISIBLE, false)
+            val decision = decideStandaloneUiAction(
+                phoneBusy = phoneBusy,
+                uiVisible = uiVisible,
+                textNotBlank = transcript.rawText.isNotBlank()
+            )
+
+            val copied = if (decision.shouldCopy) {
+                tryCopyToClipboard(appContext, transcript.rawText)
+            } else {
+                false
             }
+
+            if (decision.shouldUpdatePendingResult) {
+                prefs.edit()
+                    .putString(RecordingService.PREF_PENDING_RESULT_ID, entryId)
+                    .putBoolean(RecordingService.PREF_PENDING_RESULT_RAW_ONLY, true)
+                    .putBoolean(RecordingService.PREF_PENDING_RESULT_COPIED, copied && uiVisible)
+                    .apply()
+            }
+
+            if (decision.shouldBroadcastSuccess) {
+                val broadcast = Intent(RecordingService.BROADCAST_STATE).apply {
+                    setPackage(appContext.packageName)
+                    putExtra(RecordingService.EXTRA_STATE, RecordingService.STATE_SUCCESS)
+                    putExtra(RecordingService.EXTRA_TEXT, transcript.rawText)
+                    putExtra(RecordingService.EXTRA_DURATION, transcript.durationSeconds)
+                    putExtra(RecordingService.EXTRA_ENTRY_ID, entryId)
+                    putExtra(RecordingService.EXTRA_SKIP_AUTO_POLISH, true)
+                    putExtra(RecordingService.EXTRA_ALREADY_COPIED, copied)
+                }
+                appContext.sendBroadcast(broadcast)
+            }
+            if (decision.shouldNotify) {
+                RecordingService.showResultReadyNotification(appContext, transcript.rawText, entryId)
+            }
+        }
+    }
+
+    private fun tryCopyToClipboard(context: Context, text: String): Boolean {
+        return try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Transcription", text))
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Background clipboard copy failed; notification Copy fallback stays available", e)
+            false
         }
     }
 
     @android.annotation.SuppressLint("ApplySharedPref")
     override fun onChannelOpened(channel: ChannelClient.Channel) {
+        WearStatusSender.flushPending(applicationContext)
         val transcriptStreamNoteId = WearProtocol.parseTranscriptChannelPath(channel.path)
         if (transcriptStreamNoteId != null) {
             receiveOversizedTranscriptChannel(channel, transcriptStreamNoteId)

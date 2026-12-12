@@ -247,7 +247,14 @@ object PhoneTransferClient {
                     var taskCreatedOnWatch = false
                     val safeForWatchTask = !attemptedBluetoothNoteIds.contains(item.noteId)
                     if (item.target == WearProtocol.TARGET_TASK && vikunjaConfig != null && safeForWatchTask) {
-                        when (val taskRes = VikunjaTaskClient.createTask(vikunjaConfig, result.parsed.text)) {
+                        when (
+                            val taskRes = VikunjaTaskClient.createTask(
+                                config = vikunjaConfig,
+                                transcript = result.parsed.text,
+                                noteId = item.noteId,
+                                reconcileBeforeCreate = true
+                            )
+                        ) {
                             is VikunjaTaskClient.Result.Created -> {
                                 taskCreatedOnWatch = true
                                 Log.i(TAG, "Created Vikunja task ${taskRes.taskId ?: ""} from watch note ${item.noteId}")

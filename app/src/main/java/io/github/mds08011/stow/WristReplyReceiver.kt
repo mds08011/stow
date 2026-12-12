@@ -1,23 +1,16 @@
 package io.github.mds08011.stow
 
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Handles [RemoteInput] wrist voice replies and quick-action taps posted by [WristBridgeService].
- * Validates that [EXTRA_REPLY_URL] shares the same HTTPS origin as the configured Bridge SSE URL
- * before sending the user's bearer token.
+ * Validates same-origin and expiry, durably persists the pending reply to [WristReplyQueue]
+ * BEFORE returning from [onReceive], and attempts immediate delivery with offline retry within expiry.
  */
 class WristReplyReceiver : BroadcastReceiver() {
 
@@ -31,20 +24,8 @@ class WristReplyReceiver : BroadcastReceiver() {
         const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         const val EXTRA_EXPIRES_AT = "extra_expires_at"
 
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val executor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "stow-wrist-reply")
-        }
-        // Bounded under Android's ~10 s BroadcastReceiver goAsync() ANR window.
-        private val client: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .writeTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(4, TimeUnit.SECONDS)
-                .callTimeout(8, TimeUnit.SECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
         }
     }
 
@@ -61,83 +42,75 @@ class WristReplyReceiver : BroadcastReceiver() {
 
         if (requestId.isEmpty() || replyUrl.isEmpty()) return
 
-        if (expiresAtMillis > 0L && System.currentTimeMillis() > expiresAtMillis) {
+        val now = System.currentTimeMillis()
+        if (expiresAtMillis > 0L && now > expiresAtMillis) {
             Log.i(TAG, "Refusing late reply to expired prompt $requestId")
-            updateNotification(appContext, notificationId, "Prompt expired", "Reply was not sent", autoDismissMs = 2_500L)
+            WristReplyQueue.updateReplyNotification(
+                appContext,
+                notificationId,
+                "Prompt expired",
+                "Reply was not sent",
+                autoDismissMs = 2_500L
+            )
             return
         }
+
+        val cfg = BridgeConfig.load(appContext)
+        if (!BridgeConfig.sameOrigin(cfg.bridgeSseUrl, replyUrl)) {
+            Log.w(TAG, "Blocked wrist reply to mismatched origin for $requestId")
+            WristReplyQueue.updateReplyNotification(
+                appContext,
+                notificationId,
+                "Blocked",
+                "Reply URL did not match bridge origin"
+            )
+            return
+        }
+
+        val effectiveAction = if (replyText.isNotEmpty()) {
+            WristBridgeProtocol.ACTION_REPLY
+        } else {
+            actionName.ifEmpty { WristBridgeProtocol.ACTION_REPLY }
+        }
+        val pendingItem = WristReplyQueue.PendingReply(
+            requestId = requestId,
+            replyUrl = replyUrl,
+            action = effectiveAction,
+            replyText = replyText,
+            repliedAtMillis = now,
+            expiresAtMillis = expiresAtMillis,
+            notificationId = notificationId
+        )
+
+        // Durably persist before returning from onReceive so process death or offline Doze
+        // never drops a spoken wrist reply; WristBridgeService retries it within expiry.
+        WristReplyQueue.enqueueCommit(appContext, pendingItem)
 
         val pendingResult = goAsync()
         executor.execute {
             try {
-                val cfg = BridgeConfig.load(appContext)
-                if (!BridgeConfig.sameOrigin(cfg.bridgeSseUrl, replyUrl)) {
-                    Log.w(TAG, "Blocked wrist reply to mismatched origin for $requestId")
-                    updateNotification(appContext, notificationId, "Blocked", "Reply URL did not match bridge origin")
-                    return@execute
-                }
-
-                val effectiveAction = if (replyText.isNotEmpty()) {
-                    WristBridgeProtocol.ACTION_REPLY
-                } else {
-                    actionName.ifEmpty { WristBridgeProtocol.ACTION_REPLY }
-                }
-                val payload = WristBridgeProtocol.buildReplyJson(
-                    requestId = requestId,
-                    action = effectiveAction,
-                    replyText = replyText,
-                    repliedAtMillis = System.currentTimeMillis()
-                )
-
-                val reqBuilder = Request.Builder()
-                    .url(replyUrl)
-                    .header("Accept", "application/json")
-                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                if (cfg.bearerToken.isNotBlank()) {
-                    reqBuilder.header("Authorization", "Bearer ${cfg.bearerToken}")
-                }
-
-                client.newCall(reqBuilder.build()).execute().use { response ->
-                    if (response.isSuccessful) {
+                when (WristReplyQueue.deliverPendingBlocking(appContext, requestId)) {
+                    WristReplyQueue.SendOutcome.SENT,
+                    WristReplyQueue.SendOutcome.ALREADY_ACCEPTED ->
                         Log.i(TAG, "Sent wrist reply for $requestId ($effectiveAction)")
-                        val summary = if (replyText.isNotEmpty()) replyText else effectiveAction
-                        updateNotification(appContext, notificationId, "Reply sent", summary, autoDismissMs = 2_500L)
-                    } else {
-                        Log.w(TAG, "Wrist reply failed for $requestId: HTTP ${response.code}")
-                        updateNotification(appContext, notificationId, "Reply failed", "Server returned HTTP ${response.code}")
-                    }
+                    WristReplyQueue.SendOutcome.EXPIRED ->
+                        Log.i(TAG, "Wrist reply expired before delivery for $requestId")
+                    WristReplyQueue.SendOutcome.PERMANENT_ERROR ->
+                        Log.w(TAG, "Wrist reply permanently rejected for $requestId")
+                    WristReplyQueue.SendOutcome.RETRYABLE_ERROR ->
+                        Log.w(TAG, "Wrist reply queued for retry for $requestId")
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Wrist reply error for $requestId", e)
-                updateNotification(appContext, notificationId, "Reply failed", e.message ?: "Network error")
+                Log.w(TAG, "Wrist reply error for $requestId; kept in retry queue", e)
+                WristReplyQueue.updateReplyNotification(
+                    appContext,
+                    notificationId,
+                    "Reply queued",
+                    "Will retry while prompt stays open"
+                )
             } finally {
                 pendingResult.finish()
             }
-        }
-    }
-
-    private fun updateNotification(
-        context: Context,
-        notificationId: Int,
-        title: String,
-        text: String,
-        autoDismissMs: Long = 0L
-    ) {
-        if (notificationId == 0) return
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val notification = NotificationCompat.Builder(context, WristBridgeService.PROMPT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_mic)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setSilent(true)
-            .setAutoCancel(true)
-            .apply {
-                if (autoDismissMs > 0L) setTimeoutAfter(autoDismissMs)
-            }
-            .build()
-        try {
-            manager.notify(notificationId, notification)
-        } catch (_: SecurityException) {
         }
     }
 }

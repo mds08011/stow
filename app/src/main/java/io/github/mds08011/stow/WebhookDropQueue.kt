@@ -23,8 +23,14 @@ object WebhookDropQueue {
         val target: String = WearProtocol.TARGET_NOTE,
         val taskCreatedOnWatch: Boolean = false,
         val webhookPending: Boolean = true,
-        val vikunjaPending: Boolean = false
-    )
+        val vikunjaPending: Boolean = false,
+        val taskCreatedOnPhone: Boolean = false,
+        val vikunjaTaskId: Long? = null,
+        val vikunjaAttempted: Boolean = false
+    ) {
+        val taskHandledByClient: Boolean
+            get() = taskCreatedOnWatch || taskCreatedOnPhone
+    }
 
     fun parse(json: String?): List<Item> {
         if (json.isNullOrBlank()) return emptyList()
@@ -47,7 +53,14 @@ object WebhookDropQueue {
                         target = WearProtocol.sanitizeTarget(optString(obj, "target")),
                         taskCreatedOnWatch = obj.optBoolean("task_created_on_watch", false),
                         webhookPending = obj.optBoolean("webhook_pending", true),
-                        vikunjaPending = obj.optBoolean("vikunja_pending", false)
+                        vikunjaPending = obj.optBoolean("vikunja_pending", false),
+                        taskCreatedOnPhone = obj.optBoolean("task_created_on_phone", false),
+                        vikunjaTaskId = if (obj.isNull("vikunja_task_id")) {
+                            null
+                        } else {
+                            obj.optLong("vikunja_task_id", -1L).takeIf { it > 0L }
+                        },
+                        vikunjaAttempted = obj.optBoolean("vikunja_attempted", false)
                     )
                 }
             }
@@ -71,6 +84,11 @@ object WebhookDropQueue {
                     .put("task_created_on_watch", item.taskCreatedOnWatch)
                     .put("webhook_pending", item.webhookPending)
                     .put("vikunja_pending", item.vikunjaPending)
+                    .put("task_created_on_phone", item.taskCreatedOnPhone)
+                    .put("vikunja_attempted", item.vikunjaAttempted)
+                    .apply {
+                        item.vikunjaTaskId?.let { put("vikunja_task_id", it) }
+                    }
             )
         }
         return array.toString()
@@ -80,6 +98,17 @@ object WebhookDropQueue {
         if (!item.webhookPending && !item.vikunjaPending) return items
         val deduped = items.filter { it.noteId != item.noteId } + item
         return if (deduped.size <= maxItems) deduped else deduped.takeLast(maxItems)
+    }
+
+    /**
+     * Crash-recovery idempotent enqueue: if [item.noteId] is already persisted in [items],
+     * keeps the existing entry (and its partial-completion flags) untouched.
+     */
+    fun enqueueIfAbsent(items: List<Item>, item: Item, maxItems: Int = MAX_ITEMS): List<Item> {
+        if (!item.webhookPending && !item.vikunjaPending) return items
+        if (items.any { it.noteId == item.noteId }) return items
+        val combined = items + item
+        return if (combined.size <= maxItems) combined else combined.takeLast(maxItems)
     }
 
     fun updateOrRemove(items: List<Item>, updated: Item): List<Item> {
@@ -98,6 +127,11 @@ object WebhookDropQueue {
         .put("model", item.model)
         .put("target", WearProtocol.sanitizeTarget(item.target))
         .put("task_created_on_watch", item.taskCreatedOnWatch)
+        .put("task_created_on_phone", item.taskCreatedOnPhone)
+        .put("task_handled_by_client", item.taskHandledByClient)
+        .apply {
+            item.vikunjaTaskId?.let { put("task_id", it) }
+        }
         .toString()
 
     private fun optString(obj: JSONObject, key: String): String =
