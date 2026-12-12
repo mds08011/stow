@@ -132,6 +132,8 @@ class MainActivity : AppCompatActivity() {
                         // The route is resolved from the recorder itself and arrives in a
                         // follow-up STATE_ROUTE broadcast; never inferred from what happens
                         // to be connected.
+                        lastRouteLabel = null
+                        lastRouteSampleRate = null
                         tvMicIndicator.text = "Mic: checking…"
 
                         chronometer.base = SystemClock.elapsedRealtime()
@@ -174,6 +176,18 @@ class MainActivity : AppCompatActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                     RecordingService.STATE_SUCCESS -> {
+                        val newEntryId = intent.getStringExtra(RecordingService.EXTRA_ENTRY_ID)
+                        if (newEntryId != null && newEntryId == lastHistoryEntryId && (showingResult || isPolishing)) {
+                            clearPendingResult()
+                            refreshRetryButton()
+                            return
+                        }
+                        if (showingResult && lastHistoryEntryId != null && lastHistoryEntryId != newEntryId) {
+                            val edited = currentEditableText()
+                            if (isUsableTranscription(edited)) {
+                                persistEditedResult(edited)
+                            }
+                        }
                         val transcription = text.orEmpty()
                         lastRawTranscription = transcription
                         val duration = intent.getIntExtra(RecordingService.EXTRA_DURATION, -1)
@@ -181,7 +195,13 @@ class MainActivity : AppCompatActivity() {
 
                         // The service already saved this note; adopt its entry rather than
                         // creating a second one, and mark the hand-off as claimed.
-                        lastHistoryEntryId = intent.getStringExtra(RecordingService.EXTRA_ENTRY_ID)
+                        lastHistoryEntryId = newEntryId
+                        val savedEntry = newEntryId?.let { TranscriptionHistory.getById(this@MainActivity, it) }
+                        if (savedEntry != null && (savedEntry.routeLabel != null || savedEntry.routeSampleRate != null)) {
+                            lastRouteLabel = savedEntry.routeLabel
+                            lastRouteSampleRate = savedEntry.routeSampleRate
+                        }
+                        updateMicIndicator()
                         clearPendingResult()
                         // Not simply hidden: a recording too large to send may still be waiting.
                         refreshRetryButton()
@@ -281,6 +301,11 @@ class MainActivity : AppCompatActivity() {
 
         btnRecord = findViewById(R.id.btnRecord)
         etTranscription = findViewById(R.id.etTranscription)
+        // Disable framework view-state freezing on etTranscription: Android runs
+        // onRestoreInstanceState() AFTER onStart(), which otherwise overwrites a newer
+        // pending result (or cleared recording box) with stale frozen text. Text and
+        // selection are saved/restored explicitly in onCreate() via restoreInstanceState().
+        etTranscription.isSaveEnabled = false
         tvStatus = findViewById(R.id.tvStatus)
         tvResultLabel = findViewById(R.id.tvResultLabel)
         resultHeaderRow = findViewById(R.id.resultHeaderRow)
@@ -387,8 +412,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        // The EditText's own text is restored by the framework (it has an id); what would
-        // otherwise be lost on rotation is which mode the screen is in.
+        // etTranscription has isSaveEnabled = false so post-onStart framework restoration
+        // cannot clobber a newer pending result. Save its text and cursor explicitly here
+        // alongside screen mode so rotation keeps in-progress edits.
+        outState.putString(STATE_TRANSCRIPTION_TEXT, etTranscription.text?.toString().orEmpty())
+        outState.putInt(STATE_TRANSCRIPTION_SEL_START, etTranscription.selectionStart)
+        outState.putInt(STATE_TRANSCRIPTION_SEL_END, etTranscription.selectionEnd)
         outState.putBoolean(STATE_SHOWING_RESULT, showingResult)
         outState.putBoolean(STATE_SHOWS_POLISHED, resultShowsPolished)
         outState.putString(STATE_RAW_TRANSCRIPTION, lastRawTranscription)
@@ -431,6 +460,16 @@ class MainActivity : AppCompatActivity() {
             btnPolish.isEnabled = lastRawTranscription.isNotBlank()
             updateVariantToggle()
         }
+        val savedText = state.getString(STATE_TRANSCRIPTION_TEXT)
+        if (savedText != null) {
+            etTranscription.setText(savedText)
+            val (selStart, selEnd) = clampSelection(
+                textLength = savedText.length,
+                rawStart = state.getInt(STATE_TRANSCRIPTION_SEL_START, -1),
+                rawEnd = state.getInt(STATE_TRANSCRIPTION_SEL_END, -1)
+            )
+            etTranscription.setSelection(selStart, selEnd)
+        }
         // After showResultUi, which clears the status line.
         setStatus(state.getString(STATE_STATUS).orEmpty())
 
@@ -463,10 +502,7 @@ class MainActivity : AppCompatActivity() {
         checkForUpdatesDaily()
         // First: everything below depends on isRecording being true to life.
         syncWithService()
-        consumePendingResult()
-        surfaceHeldError()
         refreshRetryButton()
-        offerUnfinishedRecording()
         // Last: registering reports the current network at once, which is how Stow coming
         // to the front sends what is waiting.
         watchNetwork()
@@ -474,6 +510,15 @@ class MainActivity : AppCompatActivity() {
         WristBridgeService.syncState(this)
         WebhookDropClient.flushAsync(this)
         WristReplyQueue.flushAsync(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Run after onRestoreInstanceState() so any recreated view state is settled before
+        // a pending background or watch result takes the front screen.
+        consumePendingResult()
+        surfaceHeldError()
+        offerUnfinishedRecording()
     }
 
     /**
@@ -641,7 +686,7 @@ class MainActivity : AppCompatActivity() {
                     setStatus("")
                 }
                 // An upload that failed while nobody was looking is reported by
-                // surfaceHeldError, at the end of onStart, once it is known whether a
+                // surfaceHeldError, in onResume, once it is known whether a
                 // result is about to take the screen.
             }
         }
@@ -842,13 +887,31 @@ class MainActivity : AppCompatActivity() {
 
         val entry = TranscriptionHistory.getById(this, pendingId) ?: return
 
+        if (showingResult && lastHistoryEntryId != null && lastHistoryEntryId != entry.id) {
+            val edited = currentEditableText()
+            if (isUsableTranscription(edited)) {
+                persistEditedResult(edited)
+            }
+        }
+
         lastHistoryEntryId = entry.id
         lastRawTranscription = entry.rawText
         lastDurationSeconds = entry.durationSeconds
+        lastRouteLabel = entry.routeLabel
+        lastRouteSampleRate = entry.routeSampleRate
+        updateMicIndicator()
 
-        // Honour auto-polish for a result the user never got to see (watch notes stay raw).
-        if (!rawOnly && isAutoPolishEnabled() && entry.polishedText.isNullOrBlank() && entry.rawText.isNotBlank()) {
-            startPolish(entry.rawText, autoTriggered = true)
+        // Honour auto-polish for an unclaimed phone result the user hasn't already copied
+        // via the notification Copy button (watch notes always stay raw).
+        if (shouldAutoPolishPendingResult(
+                rawOnly = rawOnly,
+                alreadyCopied = alreadyCopied,
+                autoPolishEnabled = isAutoPolishEnabled(),
+                hasPolishedText = !entry.polishedText.isNullOrBlank(),
+                hasRawText = entry.rawText.isNotBlank()
+            )
+        ) {
+            startPolish(entry.rawText, autoTriggered = true, alreadyCopied = alreadyCopied)
             return
         }
 
@@ -860,7 +923,7 @@ class MainActivity : AppCompatActivity() {
             showingPolished = !entry.polishedText.isNullOrBlank(),
             autoCopy = !alreadyCopied
         )
-        Toast.makeText(this, "Transcription ready — copied", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, pendingResultToastMessage(alreadyCopied), Toast.LENGTH_SHORT).show()
     }
 
     private fun clearPendingResult() {
@@ -1287,7 +1350,7 @@ class MainActivity : AppCompatActivity() {
         setStatus("")
     }
 
-    private fun startPolish(rawText: String, autoTriggered: Boolean) {
+    private fun startPolish(rawText: String, autoTriggered: Boolean, alreadyCopied: Boolean = false) {
         if (isPolishing) {
             Toast.makeText(this, "Polish already in progress", Toast.LENGTH_SHORT).show()
             return
@@ -1306,6 +1369,10 @@ class MainActivity : AppCompatActivity() {
         val systemPrompt = PolishPresets.buildSystemPrompt(preset, getJargon().orEmpty())
 
         val targetEntryId = lastHistoryEntryId
+        if (autoTriggered && showingResult) {
+            showRecordingUi()
+            etTranscription.setText("")
+        }
         isPolishing = true
         btnPolish.isEnabled = false
         setStatus("Polishing with ${preset.name}...")
@@ -1361,7 +1428,8 @@ class MainActivity : AppCompatActivity() {
                             displayText = rawText,
                             rawText = rawText,
                             polishedText = null,
-                            saveHistory = true
+                            saveHistory = true,
+                            autoCopy = !alreadyCopied
                         )
                     } else {
                         // The transcript field was never overwritten by status text, so
@@ -2920,6 +2988,9 @@ class MainActivity : AppCompatActivity() {
         /** Automatic sends failed in a row. See [UploadQueue.AUTO_SEND_MAX_FAILURES]. */
         private var autoSendFailures = 0
 
+        private const val STATE_TRANSCRIPTION_TEXT = "transcriptionText"
+        private const val STATE_TRANSCRIPTION_SEL_START = "transcriptionSelStart"
+        private const val STATE_TRANSCRIPTION_SEL_END = "transcriptionSelEnd"
         private const val STATE_SHOWING_RESULT = "showingResult"
         private const val STATE_SHOWS_POLISHED = "resultShowsPolished"
         private const val STATE_RAW_TRANSCRIPTION = "lastRawTranscription"
@@ -2933,5 +3004,22 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_HISTORY_WATCH_ONLY = "historyWatchOnly"
         private const val STATE_HISTORY_SELECT_MODE = "historySelectMode"
         private const val STATE_HISTORY_SELECTED_IDS = "historySelectedIds"
+
+        internal fun clampSelection(textLength: Int, rawStart: Int, rawEnd: Int): Pair<Int, Int> {
+            val safeLen = textLength.coerceAtLeast(0)
+            if (rawStart < 0 || rawEnd < 0) return safeLen to safeLen
+            return rawStart.coerceIn(0, safeLen) to rawEnd.coerceIn(0, safeLen)
+        }
+
+        internal fun pendingResultToastMessage(alreadyCopied: Boolean): String =
+            if (alreadyCopied) "Transcription ready" else "Transcription ready — copied"
+
+        internal fun shouldAutoPolishPendingResult(
+            rawOnly: Boolean,
+            alreadyCopied: Boolean,
+            autoPolishEnabled: Boolean,
+            hasPolishedText: Boolean,
+            hasRawText: Boolean
+        ): Boolean = !rawOnly && !alreadyCopied && autoPolishEnabled && !hasPolishedText && hasRawText
     }
 }

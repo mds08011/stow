@@ -14,9 +14,10 @@ import android.widget.Toast
  *
  * Android 10+ silently drops background clipboard writes unless an activity has window
  * focus. Launching this translucent activity grabs focus briefly, copies the saved
- * transcript by entry id (avoiding Intent size limits on long notes), clears the pending
- * notification, and finishes immediately so the user stays in Moshi or whichever app they
- * were using.
+ * transcript by entry id (avoiding Intent size limits on long notes), cancels the
+ * notification, marks the pending result as already copied (leaving the pending entry id
+ * intact so reopening Stow displays the latest note without re-copying), and finishes
+ * immediately so the user stays in whichever app they were using.
  */
 class QuickCopyActivity : Activity() {
 
@@ -68,11 +69,11 @@ class QuickCopyActivity : Activity() {
 
         if (copySucceeded) {
             val prefs = getSharedPreferences(RecordingService.PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getString(RecordingService.PREF_PENDING_RESULT_ID, null) == entryId) {
+            if (shouldMarkPendingResultCopied(prefs.getString(RecordingService.PREF_PENDING_RESULT_ID, null), entryId)) {
+                // Keep PREF_PENDING_RESULT_ID (and RAW_ONLY) so MainActivity updates the
+                // front screen to this note on next open, while suppressing a duplicate copy.
                 prefs.edit()
-                    .remove(RecordingService.PREF_PENDING_RESULT_ID)
-                    .remove(RecordingService.PREF_PENDING_RESULT_RAW_ONLY)
-                    .remove(RecordingService.PREF_PENDING_RESULT_COPIED)
+                    .putBoolean(RecordingService.PREF_PENDING_RESULT_COPIED, true)
                     .apply()
                 try {
                     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
@@ -84,5 +85,10 @@ class QuickCopyActivity : Activity() {
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
+    }
+
+    companion object {
+        internal fun shouldMarkPendingResultCopied(pendingId: String?, copiedEntryId: String): Boolean =
+            copiedEntryId.isNotBlank() && pendingId == copiedEntryId
     }
 }
