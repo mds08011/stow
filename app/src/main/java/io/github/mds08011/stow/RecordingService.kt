@@ -349,6 +349,13 @@ class RecordingService : Service() {
         internal fun isWatchAudioFile(path: String): Boolean =
             File(path).name.startsWith(WATCH_FILE_PREFIX)
 
+        /** Watch dictations stay raw-only and auto-copy in background; skip service copy when phone UI will copy once on STATE_SUCCESS. */
+        internal fun shouldCopyToClipboard(
+            deferClipboard: Boolean,
+            isWatchNote: Boolean,
+            uiVisible: Boolean = false
+        ): Boolean = (!deferClipboard || isWatchNote) && !(isWatchNote && uiVisible)
+
         /**
          * Hands a completed recording received from Stow Wear into [RecordingService].
          * If Android 12+ refuses a background foreground-service start (e.g. battery
@@ -1293,7 +1300,9 @@ class RecordingService : Service() {
         val prefs = prefs()
         apiKey = prefs.getString("api_key", "").orEmpty()
         jargon = prefs.getString("api_jargon", "").orEmpty()
-        deferClipboard = true
+        if (!isRecording && !uploadInFlight) {
+            deferClipboard = false
+        }
 
         routes[file.absolutePath] = WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
         if (noteId.isNotBlank() && nodeId.isNotBlank()) {
@@ -1667,8 +1676,9 @@ class RecordingService : Service() {
                     } else {
                         val batch = landed + landedUnseen
                         landedUnseen = 0
+                        val uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
                         try {
-                            if (!deferClipboard) {
+                            if (text.isNotBlank() && shouldCopyToClipboard(deferClipboard, isWatchNote, uiVisible)) {
                                 copyToClipboard(text)
                             }
                         } catch (e: Exception) {
@@ -1685,10 +1695,9 @@ class RecordingService : Service() {
                             skipAutoPolish = isWatchNote
                         )
 
-                        // Clipboard writes are blocked for background apps on Android 10+,
-                        // so a notification is the only way to hand the result back when
-                        // the UI is gone.
-                        if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                        // Keep the notification with one-tap Copy as a fallback whenever
+                        // the UI is not visible.
+                        if (entry != null && !uiVisible) {
                             showResultReadyNotification(text, entry.id)
                         }
                     }

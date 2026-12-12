@@ -12,11 +12,7 @@
     <string name="clock_24h">24-hour</string>
     <string name="clock_12h">12-hour</string>
 
-    <string name="config_show_seconds">Active seconds</string>
-
-    <string name="slot_left">Left utility</string>
-    <string name="slot_center_mic">Stow mic</string>
-    <string name="slot_right">Right utility</string>
-    <string name="slot_bottom_left">Bottom left</string>
-    <string name="slot_bottom_right">Bottom right</string>
+    <string name="slot_weather">Weather / Left</string>
+    <string name="slot_center_action">Quick action</string>
+    <string name="slot_notifications">Notifications / Right</string>
 </resources>

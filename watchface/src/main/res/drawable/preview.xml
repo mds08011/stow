@@ -10,75 +10,83 @@
         android:fillColor="#FF000000"
         android:pathData="M225,0 A225,225 0 1,1 224.99,0 Z" />
 
-    <!-- Top battery gauge track (-55 deg to +55 deg, r=208) -->
+    <!-- Top battery gauge track (-52 deg to +52 deg, r=208) -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FF262626"
-        android:strokeWidth="10"
+        android:strokeColor="#FF242424"
+        android:strokeWidth="9"
         android:strokeLineCap="round"
-        android:pathData="M54.6,105.7 A208,208 0 0,1 395.4,105.7" />
+        android:pathData="M61.1,96.9 A208,208 0 0,1 388.9,96.9" />
 
-    <!-- Top battery gauge active fill (~82%) in safety amber -->
+    <!-- Top battery gauge active fill (~80%) in safety amber -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFF9F0A"
-        android:strokeWidth="10"
+        android:strokeWidth="9"
         android:strokeLineCap="round"
-        android:pathData="M54.6,105.7 A208,208 0 0,1 350.0,59.0" />
+        android:pathData="M61.1,96.9 A208,208 0 0,1 335.0,48.5" />
 
-    <!-- Top battery bar indicator -->
+    <!-- Top battery readout silhouette -->
     <path
         android:fillColor="#FFFF9F0A"
-        android:pathData="M190,46 h70 v12 h-70 z" />
+        android:pathData="M190,42 h70 v12 h-70 z" />
 
-    <!-- Date bar -->
+    <!-- Date silhouette -->
     <path
         android:fillColor="#FFB8B8B8"
-        android:pathData="M150,82 h150 v10 h-150 z" />
+        android:pathData="M150,76 h150 v10 h-150 z" />
 
-    <!-- Hero 24h time silhouette -->
+    <!-- Centered prominent hero 24h time silhouette -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M62,126 h54 v66 h-54 z M126,126 h54 v66 h-54 z M192,140 h10 v12 h-10 z M192,166 h10 v12 h-10 z M214,126 h54 v66 h-54 z M278,126 h54 v66 h-54 z" />
+        android:pathData="M78,116 h60 v86 h-60 z M148,116 h60 v86 h-60 z M220,136 h10 v14 h-10 z M220,170 h10 v14 h-10 z M242,116 h60 v86 h-60 z M312,116 h60 v86 h-60 z" />
 
-    <!-- Active seconds in safety amber -->
+    <!-- Subtle hairline divider -->
+    <path
+        android:fillColor="#FF242424"
+        android:pathData="M56,226 h338 v2 h-338 z" />
+
+    <!-- Left weather silhouette (borderless, centered on x=102) -->
     <path
         android:fillColor="#FFFF9F0A"
-        android:pathData="M348,158 h22 v34 h-22 z M376,158 h22 v34 h-22 z" />
+        android:pathData="M102,256 a12,12 0 1,1 0,24 a12,12 0 1,1 0,-24 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M74,292 h56 v16 h-56 z" />
 
-    <!-- Instrument divider -->
+    <!-- Center discreet 3-bar action trigger -->
     <path
-        android:fillColor="#FF2A2A2A"
-        android:pathData="M54,216 h342 v2 h-342 z" />
+        android:fillColor="#FF101010"
+        android:strokeColor="#FF2C2C2C"
+        android:strokeWidth="2"
+        android:pathData="M225,241 A46,46 0 1,1 224.99,241 Z" />
+    <path
+        android:fillColor="#FF8F8F8F"
+        android:pathData="M214,277 h5 v20 h-5 z M222.5,269 h5 v36 h-5 z M231,277 h5 v20 h-5 z" />
 
-    <!-- 5 Complication slots (center highlighted in safety amber for Stow Mic) -->
+    <!-- Right subtle notification silhouette (borderless, centered on x=346) -->
     <path
-        android:fillColor="#FF141414"
-        android:strokeColor="#FF2E2E2E"
-        android:strokeWidth="2"
-        android:pathData="M62,230 h74 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-74 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
+        android:fillColor="#FF555555"
+        android:pathData="M346,264 a10,10 0 1,1 0,20 a10,10 0 1,1 0,-20 z M332,294 h28 v14 h-28 z" />
+
+    <!-- Bottom steps readout silhouette -->
     <path
-        android:fillColor="#FF1C160C"
-        android:strokeColor="#FFFF9F0A"
-        android:strokeWidth="3"
-        android:pathData="M180,230 h90 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-90 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
-    <!-- Mic glyph in center slot -->
+        android:fillColor="#FFA8A8A8"
+        android:pathData="M175,356 h100 v12 h-100 z" />
+
+    <!-- Bottom steps gauge track (232 deg to 128 deg, r=208) -->
     <path
-        android:fillColor="#FFFF9F0A"
-        android:pathData="M225,248 a8,8 0 0,1 8,8 v14 a8,8 0 0,1 -16,0 v-14 a8,8 0 0,1 8,-8 z M211,270 h4 a10,10 0 0,0 20,0 h4 a14,14 0 0,1 -12,13.8 v6.2 h-4 v-6.2 a14,14 0 0,1 -12,-13.8 z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FF242424"
+        android:strokeWidth="9"
+        android:strokeLineCap="round"
+        android:pathData="M61.1,353.1 A208,208 0 0,0 388.9,353.1" />
+
+    <!-- Bottom steps gauge fill (~65%) in muted silver -->
     <path
-        android:fillColor="#FF141414"
-        android:strokeColor="#FF2E2E2E"
-        android:strokeWidth="2"
-        android:pathData="M314,230 h74 a16,16 0 0,1 16,16 v54 a16,16 0 0,1 -16,16 h-74 a16,16 0 0,1 -16,-16 v-54 a16,16 0 0,1 16,-16 z" />
-    <path
-        android:fillColor="#FF141414"
-        android:strokeColor="#FF2E2E2E"
-        android:strokeWidth="2"
-        android:pathData="M124,328 h78 a16,16 0 0,1 16,16 v40 a16,16 0 0,1 -16,16 h-78 a16,16 0 0,1 -16,-16 v-40 a16,16 0 0,1 16,-16 z" />
-    <path
-        android:fillColor="#FF141414"
-        android:strokeColor="#FF2E2E2E"
-        android:strokeWidth="2"
-        android:pathData="M248,328 h78 a16,16 0 0,1 16,16 v40 a16,16 0 0,1 -16,16 h-78 a16,16 0 0,1 -16,-16 v-40 a16,16 0 0,1 16,-16 z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FF98989D"
+        android:strokeWidth="9"
+        android:strokeLineCap="round"
+        android:pathData="M61.1,353.1 A208,208 0 0,0 288.0,423.2" />
 </vector>

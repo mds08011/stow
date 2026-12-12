@@ -85,7 +85,7 @@
         <service
             android:name=".StowComplicationService"
             android:exported="true"
-            android:icon="@drawable/ic_stat_mic"
+            android:icon="@drawable/ic_stow_bars"
             android:label="@string/complication_label"
             android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
             <intent-filter>

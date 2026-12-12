@@ -1,7 +1,11 @@
 package io.github.mds08011.stow
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
@@ -129,7 +133,21 @@ class WearAudioListenerService : WearableListenerService() {
             }
             appContext.sendBroadcast(broadcast)
         } else {
+            if (!phoneBusy && transcript.rawText.isNotBlank()) {
+                copyToClipboardAsync(appContext, transcript.rawText)
+            }
             RecordingService.showResultReadyNotification(appContext, transcript.rawText, entry.id)
+        }
+    }
+
+    private fun copyToClipboardAsync(context: Context, text: String) {
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Transcription", text))
+            } catch (e: Exception) {
+                Log.w(TAG, "Background clipboard copy failed; notification Copy fallback stays available", e)
+            }
         }
     }
 

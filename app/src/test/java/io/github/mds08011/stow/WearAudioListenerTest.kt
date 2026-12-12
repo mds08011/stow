@@ -34,6 +34,16 @@ class WearAudioListenerTest {
     }
 
     @Test
+    fun `watch notes auto-copy in background and defer to MainActivity when UI is visible`() {
+        assertTrue(RecordingService.shouldCopyToClipboard(deferClipboard = false, isWatchNote = false, uiVisible = false))
+        assertFalse(RecordingService.shouldCopyToClipboard(deferClipboard = true, isWatchNote = false, uiVisible = false))
+        assertTrue(RecordingService.shouldCopyToClipboard(deferClipboard = true, isWatchNote = true, uiVisible = false))
+        assertTrue(RecordingService.shouldCopyToClipboard(deferClipboard = false, isWatchNote = true, uiVisible = false))
+        assertFalse(RecordingService.shouldCopyToClipboard(deferClipboard = false, isWatchNote = true, uiVisible = true))
+        assertFalse(RecordingService.shouldCopyToClipboard(deferClipboard = true, isWatchNote = true, uiVisible = true))
+    }
+
+    @Test
     fun `phone updater skips wear apk even when listed first`() {
         val assets = JSONArray()
             .put(JSONObject().put("name", "stow-wear-v2.9.0.apk").put("browser_download_url", "https://example/wear.apk"))

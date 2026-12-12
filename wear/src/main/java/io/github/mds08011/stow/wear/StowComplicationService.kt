@@ -37,7 +37,7 @@ class StowComplicationService : SuspendingComplicationDataSourceService() {
         waiting: Int,
         tapAction: PendingIntent?
     ): ComplicationData? {
-        val iconRes = if (recording) R.drawable.ic_stop else R.drawable.ic_stat_mic
+        val iconRes = if (recording) R.drawable.ic_stop else R.drawable.ic_stow_bars
         val icon = Icon.createWithResource(this, iconRes)
         val desc = PlainComplicationText.Builder(
             if (recording) "Stop Stow recording" else "Start Stow dictation"
@@ -48,7 +48,7 @@ class StowComplicationService : SuspendingComplicationDataSourceService() {
                 val label = when {
                     recording -> "Live"
                     waiting > 0 -> "${waiting}Q"
-                    else -> "Stow"
+                    else -> ""
                 }
                 ShortTextComplicationData.Builder(
                     text = PlainComplicationText.Builder(label).build(),
