@@ -100,11 +100,11 @@
             </Default>
         </Condition>
 
-        <!-- Date line: FRI DEC 11 -->
-        <PartText x="85" y="68" width="280" height="28">
+        <!-- Date line (left of center, paired with Sunrise/Sunset slot on right) -->
+        <PartText x="108" y="68" width="124" height="26">
             <Variant mode="AMBIENT" target="alpha" value="170" />
-            <Text align="CENTER">
-                <Font family="SYNC_TO_DEVICE" size="20" weight="SEMI_BOLD" color="#ffb8b8b8">
+            <Text align="END">
+                <Font family="SYNC_TO_DEVICE" size="19" weight="SEMI_BOLD" color="#ffb8b8b8">
                     <Upper>
                         <Template>%s %s %s<Parameter expression="[DAY_OF_WEEK_S]" /><Parameter expression="[MONTH_S]" /><Parameter expression="[DAY_Z]" /></Template>
                     </Upper>
@@ -140,14 +140,14 @@
             </Rectangle>
         </PartDraw>
 
-        <!-- Slot 11: Left borderless utility (default: Pixel Weather current temp, fallback Sunrise/Sunset) -->
+        <!-- Slot 12: Left borderless utility (default: Pixel Weather RANGED_VALUE with High/Low temp bar) -->
         <ComplicationSlot x="46" y="242" width="114" height="90"
-            slotId="11" name="slot_weather" displayName="slot_weather"
-            supportedTypes="SHORT_TEXT RANGED_VALUE MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
+            slotId="12" name="slot_weather" displayName="slot_weather"
+            supportedTypes="RANGED_VALUE SHORT_TEXT MONOCHROMATIC_IMAGE SMALL_IMAGE EMPTY">
             <BoundingRoundBox x="0" y="0" width="114" height="90" cornerRadius="16" />
             <DefaultProviderPolicy
                 primaryProvider="com.google.android.apps.weather/com.google.android.wearable.weather.pixel.ui.complications.currentweather.CWComplicationService"
-                primaryProviderType="SHORT_TEXT"
+                primaryProviderType="RANGED_VALUE"
                 defaultSystemProvider="SUNRISE_SUNSET"
                 defaultSystemProviderType="SHORT_TEXT" />
 
@@ -175,7 +175,11 @@
             </Complication>
 
             <Complication type="RANGED_VALUE">
-                <PartText x="4" y="16" width="106" height="28">
+                <PartImage x="45" y="4" width="24" height="24" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="140" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="4" y="30" width="106" height="28">
                     <Variant mode="AMBIENT" target="alpha" value="165" />
                     <Text align="CENTER" ellipsis="TRUE">
                         <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" color="#ffffffff">
@@ -183,24 +187,24 @@
                         </Font>
                     </Text>
                 </PartText>
-                <PartText x="4" y="46" width="106" height="18">
+                <PartDraw x="16" y="63" width="82" height="6">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <RoundRectangle x="0" y="0" width="82" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Fill color="#ff2a2a2a" />
+                    </RoundRectangle>
+                    <RoundRectangle x="0" y="0" width="82" height="6" cornerRadiusX="3" cornerRadiusY="3">
+                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 82" />
+                        <Fill color="[CONFIGURATION.themeColor.0]" />
+                    </RoundRectangle>
+                </PartDraw>
+                <PartText x="4" y="72" width="106" height="16">
                     <Variant mode="AMBIENT" target="alpha" value="0" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="13" weight="NORMAL" color="#ff8f8f8f">
+                        <Font family="SYNC_TO_DEVICE" size="12" weight="NORMAL" color="#ff8f8f8f">
                             <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
                         </Font>
                     </Text>
                 </PartText>
-                <PartDraw x="18" y="70" width="78" height="5">
-                    <Variant mode="AMBIENT" target="alpha" value="0" />
-                    <RoundRectangle x="0" y="0" width="78" height="5" cornerRadiusX="2.5" cornerRadiusY="2.5">
-                        <Fill color="#ff2a2a2a" />
-                    </RoundRectangle>
-                    <RoundRectangle x="0" y="0" width="78" height="5" cornerRadiusX="2.5" cornerRadiusY="2.5">
-                        <Transform target="width" value="clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 78" />
-                        <Fill color="[CONFIGURATION.themeColor.0]" />
-                    </RoundRectangle>
-                </PartDraw>
             </Complication>
 
             <Complication type="MONOCHROMATIC_IMAGE">
@@ -464,5 +468,117 @@
                 </PartDraw>
             </Default>
         </Condition>
+
+        <!-- Slot 15: Top sunrise/sunset time paired beside date (placed after core slots to preserve Wear OS slot order) -->
+        <ComplicationSlot x="240" y="64" width="112" height="32"
+            slotId="15" name="slot_solar" displayName="slot_solar"
+            supportedTypes="SHORT_TEXT EMPTY">
+            <BoundingRoundBox x="0" y="0" width="112" height="32" cornerRadius="10" />
+            <DefaultProviderPolicy
+                primaryProvider="com.google.android.apps.weather/com.google.android.wearable.weather.pixel.ui.complications.solar.SolarComplicationService"
+                primaryProviderType="SHORT_TEXT"
+                defaultSystemProvider="SUNRISE_SUNSET"
+                defaultSystemProviderType="SHORT_TEXT" />
+
+            <Complication type="SHORT_TEXT">
+                <PartImage x="2" y="6" width="20" height="20" tintColor="[CONFIGURATION.themeColor.0]">
+                    <Variant mode="AMBIENT" target="alpha" value="135" />
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="26" y="4" width="84" height="26">
+                    <Variant mode="AMBIENT" target="alpha" value="155" />
+                    <Text align="START" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="SEMI_BOLD" color="#ffb8b8b8">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 14: Left slim bezel rim arc (default: Pixel Weather UV Index; swappable to any RANGED_VALUE) -->
+        <ComplicationSlot x="0" y="0" width="450" height="450"
+            slotId="14" name="slot_left_rim" displayName="slot_left_rim"
+            supportedTypes="RANGED_VALUE EMPTY">
+            <BoundingArc centerX="225" centerY="225" width="416" height="416" thickness="28"
+                isRoundEdge="TRUE" startAngle="244" endAngle="296" direction="CLOCKWISE" />
+            <DefaultProviderPolicy
+                primaryProvider="com.google.android.apps.weather/com.google.android.wearable.weather.pixel.ui.complications.uv.UvComplicationService"
+                primaryProviderType="RANGED_VALUE"
+                defaultSystemProvider="EMPTY"
+                defaultSystemProviderType="EMPTY" />
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="450" height="450">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Arc centerX="225" centerY="225" width="416" height="416"
+                        startAngle="244" endAngle="296" direction="CLOCKWISE">
+                        <Stroke color="#ff2e2e2e" thickness="8" cap="ROUND" />
+                    </Arc>
+                </PartDraw>
+                <Condition>
+                    <Expressions>
+                        <Expression name="left_rim_high"><![CDATA[([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])) >= 0.55]]></Expression>
+                        <Expression name="left_rim_nonzero"><![CDATA[[COMPLICATION.RANGED_VALUE_VALUE] > [COMPLICATION.RANGED_VALUE_MIN]]]></Expression>
+                    </Expressions>
+                    <Compare expression="left_rim_high">
+                        <PartDraw x="0" y="0" width="450" height="450">
+                            <Variant mode="AMBIENT" target="alpha" value="100" />
+                            <Arc centerX="225" centerY="225" width="416" height="416"
+                                startAngle="244" endAngle="296" direction="CLOCKWISE">
+                                <Transform target="endAngle" value="244 + (clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 52)" />
+                                <Stroke color="[CONFIGURATION.themeColor.0]" thickness="8" cap="ROUND" />
+                            </Arc>
+                        </PartDraw>
+                    </Compare>
+                    <Compare expression="left_rim_nonzero">
+                        <PartDraw x="0" y="0" width="450" height="450">
+                            <Variant mode="AMBIENT" target="alpha" value="90" />
+                            <Arc centerX="225" centerY="225" width="416" height="416"
+                                startAngle="244" endAngle="296" direction="CLOCKWISE">
+                                <Transform target="endAngle" value="244 + (clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 52)" />
+                                <Stroke color="#ff38bdf8" thickness="8" cap="ROUND" />
+                            </Arc>
+                        </PartDraw>
+                    </Compare>
+                </Condition>
+            </Complication>
+        </ComplicationSlot>
+
+        <!-- Slot 16: Right slim bezel rim arc (empty/invisible by default; optional RANGED_VALUE slot) -->
+        <ComplicationSlot x="0" y="0" width="450" height="450"
+            slotId="16" name="slot_right_rim" displayName="slot_right_rim"
+            supportedTypes="RANGED_VALUE EMPTY">
+            <BoundingArc centerX="225" centerY="225" width="416" height="416" thickness="28"
+                isRoundEdge="TRUE" startAngle="116" endAngle="64" direction="COUNTER_CLOCKWISE" />
+            <DefaultProviderPolicy
+                defaultSystemProvider="EMPTY"
+                defaultSystemProviderType="EMPTY" />
+
+            <Complication type="RANGED_VALUE">
+                <PartDraw x="0" y="0" width="450" height="450">
+                    <Variant mode="AMBIENT" target="alpha" value="0" />
+                    <Arc centerX="225" centerY="225" width="416" height="416"
+                        startAngle="116" endAngle="64" direction="COUNTER_CLOCKWISE">
+                        <Stroke color="#ff2e2e2e" thickness="8" cap="ROUND" />
+                    </Arc>
+                </PartDraw>
+                <Condition>
+                    <Expressions>
+                        <Expression name="right_rim_nonzero"><![CDATA[[COMPLICATION.RANGED_VALUE_VALUE] > [COMPLICATION.RANGED_VALUE_MIN]]]></Expression>
+                    </Expressions>
+                    <Compare expression="right_rim_nonzero">
+                        <PartDraw x="0" y="0" width="450" height="450">
+                            <Variant mode="AMBIENT" target="alpha" value="95" />
+                            <Arc centerX="225" centerY="225" width="416" height="416"
+                                startAngle="116" endAngle="64" direction="COUNTER_CLOCKWISE">
+                                <Transform target="endAngle" value="116 - (clamp(([COMPLICATION.RANGED_VALUE_VALUE] - [COMPLICATION.RANGED_VALUE_MIN]) / (([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN]) == 0 ? 1 : ([COMPLICATION.RANGED_VALUE_MAX] - [COMPLICATION.RANGED_VALUE_MIN])), 0, 1) * 52)" />
+                                <Stroke color="[CONFIGURATION.themeColor.0]" thickness="8" cap="ROUND" />
+                            </Arc>
+                        </PartDraw>
+                    </Compare>
+                </Condition>
+            </Complication>
+        </ComplicationSlot>
     </Scene>
 </WatchFace>

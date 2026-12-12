@@ -9,15 +9,22 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.util.Linkify
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.Chronometer
@@ -1496,25 +1503,104 @@ class MainActivity : AppCompatActivity() {
 
     // region History browser
 
+    private fun resolveThemeColor(attr: Int, fallback: Int): Int {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(attr, tv, true)) {
+            if (tv.resourceId != 0) ContextCompat.getColor(this, tv.resourceId) else tv.data
+        } else {
+            fallback
+        }
+    }
+
     private fun showHistoryBrowser() {
         val density = resources.displayMetrics.density
         val pad = (16 * density).toInt()
+        val padSmall = (8 * density).toInt()
+        val padTiny = (4 * density).toInt()
+        val minTouch = (44 * density).toInt()
+
+        val primaryInk = resolveThemeColor(android.R.attr.textColorPrimary, 0xFF111111.toInt())
+        val secondaryInk = resolveThemeColor(android.R.attr.textColorSecondary, 0xFF6E6E6E.toInt())
+        val accentInk = ContextCompat.getColor(this, R.color.primaryText)
+        val primaryFill = ContextCompat.getColor(this, R.color.primary)
+        val chipFillActive = (accentInk and 0x00FFFFFF) or 0x24000000
+        val chipStroke = (secondaryInk and 0x00FFFFFF) or 0x44000000
+
+        var watchOnly = false
+        var selectMode = false
+        var currentQuery = ""
+        val selectedIds = LinkedHashSet<String>()
+        var allEntries = TranscriptionHistory.getAll(this)
+        var currentRows: List<HistoryListFormatter.Row> = emptyList()
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad / 2, pad, pad / 2)
+            setPadding(pad, padSmall, pad, padSmall)
         }
 
         val searchInput = EditText(this).apply {
             hint = "Search notes…"
             setSingleLine(true)
             textSize = 16f
+            minHeight = minTouch
         }
         container.addView(searchInput)
+
+        fun styleChip(view: TextView, active: Boolean) {
+            view.setTextColor(if (active) accentInk else secondaryInk)
+            view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            view.background = GradientDrawable().apply {
+                cornerRadius = 18 * density
+                setColor(if (active) chipFillActive else 0x00000000)
+                setStroke((1 * density).toInt().coerceAtLeast(1), if (active) accentInk else chipStroke)
+            }
+        }
+
+        fun makeActionChip(label: String): TextView = TextView(this).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            minHeight = minTouch
+            minWidth = (56 * density).toInt()
+            setPadding((14 * density).toInt(), 0, (14 * density).toInt(), 0)
+        }
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, padTiny, 0, padTiny)
+        }
+        val chipAll = makeActionChip("All")
+        val chipWatch = makeActionChip("Watch")
+        val filterGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(chipAll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = padSmall
+            })
+            addView(chipWatch)
+            visibility = if (HistoryListFormatter.hasWatchEntries(allEntries)) View.VISIBLE else View.GONE
+        }
+        val spacer = View(this)
+        val btnSelectMode = TextView(this).apply {
+            text = "Select"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentInk)
+            gravity = Gravity.CENTER
+            minHeight = minTouch
+            minWidth = (60 * density).toInt()
+            setPadding(padSmall, 0, padTiny, 0)
+        }
+        controlsRow.addView(filterGroup)
+        controlsRow.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+        controlsRow.addView(btnSelectMode)
+        container.addView(controlsRow)
 
         val emptyView = TextView(this).apply {
             text = "No notes yet. Record something to build history."
             textSize = 14f
+            setTextColor(secondaryInk)
             setPadding(0, pad, 0, pad)
             visibility = View.GONE
         }
@@ -1523,46 +1609,207 @@ class MainActivity : AppCompatActivity() {
         val listView = ListView(this).apply {
             dividerHeight = 1
         }
-        val listParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            (360 * density).toInt()
+        val listHeight = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+            .coerceAtLeast((360 * density).toInt())
+        container.addView(
+            listView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight)
         )
-        container.addView(listView, listParams)
 
-        var currentEntries = TranscriptionHistory.getAll(this)
-
-        fun labelsFor(entries: List<TranscriptionHistory.Entry>): List<String> {
-            return entries.map { entry ->
-                val duration = entry.formattedDuration()?.let { " · $it" }.orEmpty()
-                val model = entry.model?.let { " · ${GroqUsage.shortLabel(it).lowercase(Locale.getDefault())}" }.orEmpty()
-                val badge = if (!entry.polishedText.isNullOrBlank()) " · polished" else ""
-                val warning = entry.qualityWarning()?.let { " · ⚠ $it" }.orEmpty()
-                "${entry.formattedTimestamp()}$duration$model$badge$warning\n${entry.preview(90)}"
+        val btnCopySelected = Button(this).apply {
+            text = "Copy selected"
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 10 * density
+                setColor(primaryFill)
             }
+            minHeight = minTouch
+            visibility = View.GONE
+        }
+        container.addView(
+            btnCopySelected,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = padSmall
+            }
+        )
+
+        var dialogRef: AlertDialog? = null
+
+        fun updateSelectionBar() {
+            btnSelectMode.text = if (selectMode) "Cancel" else "Select"
+            btnCopySelected.visibility = if (selectMode) View.VISIBLE else View.GONE
+            val count = selectedIds.size
+            btnCopySelected.text = if (count == 0) "Copy selected" else "Copy selected ($count)"
+            btnCopySelected.isEnabled = count > 0
+            btnCopySelected.alpha = if (count > 0) 1f else 0.45f
         }
 
-        fun refreshList(query: String) {
-            currentEntries = TranscriptionHistory.search(this, query)
-            if (currentEntries.isEmpty()) {
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = currentRows.size
+            override fun getItem(position: Int): HistoryListFormatter.Row = currentRows[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getViewTypeCount(): Int = 2
+            override fun getItemViewType(position: Int): Int = when (currentRows[position]) {
+                is HistoryListFormatter.Row.Header -> 0
+                is HistoryListFormatter.Row.Note -> 1
+            }
+
+            override fun isEnabled(position: Int): Boolean =
+                position in currentRows.indices && currentRows[position] is HistoryListFormatter.Row.Note
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                return when (val row = currentRows[position]) {
+                    is HistoryListFormatter.Row.Header -> {
+                        val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
+                            textSize = 12f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(secondaryInk)
+                            setPadding(0, (12 * density).toInt(), 0, padTiny)
+                        }
+                        tv.text = row.label
+                        tv
+                    }
+                    is HistoryListFormatter.Row.Note -> {
+                        val entry = row.entry
+                        val rowView = (convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
+
+                            val check = CheckBox(this@MainActivity).apply {
+                                id = View.generateViewId()
+                                isClickable = false
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                            }
+                            addView(check, LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                marginEnd = padSmall
+                            })
+
+                            val textCol = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                            }
+                            val bodyView = TextView(this@MainActivity).apply {
+                                textSize = 15f
+                                setTextColor(primaryInk)
+                                maxLines = 3
+                                ellipsize = TextUtils.TruncateAt.END
+                                setLineSpacing(0f, 1.15f)
+                            }
+                            val metaView = TextView(this@MainActivity).apply {
+                                textSize = 12f
+                                setTextColor(secondaryInk)
+                                setSingleLine(true)
+                                ellipsize = TextUtils.TruncateAt.END
+                                setPadding(0, (3 * density).toInt(), 0, 0)
+                            }
+                            textCol.addView(bodyView)
+                            textCol.addView(metaView)
+                            addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                            val copyView = TextView(this@MainActivity).apply {
+                                text = "Copy"
+                                textSize = 13f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(accentInk)
+                                gravity = Gravity.CENTER
+                                minWidth = (56 * density).toInt()
+                                minHeight = minTouch
+                                setPadding(padSmall, 0, padTiny, 0)
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                            }
+                            addView(copyView)
+                            tag = arrayOf(check, bodyView, metaView, copyView)
+                        }
+
+                        @Suppress("UNCHECKED_CAST")
+                        val holder = rowView.tag as Array<View>
+                        val check = holder[0] as CheckBox
+                        val bodyView = holder[1] as TextView
+                        val metaView = holder[2] as TextView
+                        val copyView = holder[3] as TextView
+
+                        bodyView.text = HistoryListFormatter.previewText(entry)
+                        metaView.text = HistoryListFormatter.formatMetaLine(entry)
+                        check.visibility = if (selectMode) View.VISIBLE else View.GONE
+                        check.isChecked = entry.id in selectedIds
+                        copyView.visibility = if (selectMode) View.GONE else View.VISIBLE
+                        copyView.setOnClickListener {
+                            val text = entry.displayText()
+                            if (text.isNotBlank()) {
+                                copyToClipboard(text)
+                                Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
+                                dialogRef?.dismiss()
+                            }
+                        }
+                        rowView
+                    }
+                }
+            }
+        }
+        listView.adapter = adapter
+
+        fun refreshList() {
+            allEntries = TranscriptionHistory.getAll(this)
+            val searched = TranscriptionHistory.search(this, currentQuery)
+            filterGroup.visibility = if (HistoryListFormatter.hasWatchEntries(allEntries)) View.VISIBLE else View.GONE
+            if (filterGroup.visibility != View.VISIBLE) watchOnly = false
+            styleChip(chipAll, !watchOnly)
+            styleChip(chipWatch, watchOnly)
+
+            currentRows = HistoryListFormatter.buildRows(searched, watchOnly = watchOnly)
+            if (currentRows.isEmpty()) {
                 emptyView.visibility = View.VISIBLE
-                emptyView.text = if (query.isBlank()) {
-                    "No notes yet. Record something to build history."
-                } else {
-                    "No notes match \"$query\"."
+                emptyView.text = when {
+                    currentQuery.isNotBlank() -> "No notes match \"$currentQuery\"."
+                    watchOnly -> "No watch notes yet."
+                    else -> "No notes yet. Record something to build history."
                 }
                 listView.visibility = View.GONE
             } else {
                 emptyView.visibility = View.GONE
                 listView.visibility = View.VISIBLE
-                listView.adapter = ArrayAdapter(
-                    this,
-                    android.R.layout.simple_list_item_1,
-                    labelsFor(currentEntries)
-                )
+            }
+            updateSelectionBar()
+            adapter.notifyDataSetChanged()
+        }
+
+        chipAll.setOnClickListener {
+            if (watchOnly) {
+                watchOnly = false
+                refreshList()
+            }
+        }
+        chipWatch.setOnClickListener {
+            if (!watchOnly) {
+                watchOnly = true
+                refreshList()
+            }
+        }
+        btnSelectMode.setOnClickListener {
+            selectMode = !selectMode
+            if (!selectMode) selectedIds.clear()
+            updateSelectionBar()
+            adapter.notifyDataSetChanged()
+        }
+        btnCopySelected.setOnClickListener {
+            val combined = HistoryListFormatter.combineSelected(allEntries, selectedIds)
+            if (combined.isNotBlank()) {
+                copyToClipboard(combined)
+                val count = selectedIds.size
+                val msg = if (count == 1) "Copied 1 note" else "Copied $count notes"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                dialogRef?.dismiss()
             }
         }
 
-        refreshList("")
+        refreshList()
 
         // Debounced so a fast typist does not re-filter the whole history on every keystroke.
         val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -1572,7 +1819,10 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 pendingSearch?.let { searchHandler.removeCallbacks(it) }
                 val query = s?.toString().orEmpty()
-                val runnable = Runnable { refreshList(query) }
+                val runnable = Runnable {
+                    currentQuery = query
+                    refreshList()
+                }
                 pendingSearch = runnable
                 searchHandler.postDelayed(runnable, SEARCH_DEBOUNCE_MILLIS)
             }
@@ -1580,7 +1830,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Transcription History")
+            .setTitle("History")
             .setView(container)
             .setPositiveButton("Close", null)
             .setNeutralButton("Export all") { _, _ ->
@@ -1592,15 +1842,32 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .create()
+        dialogRef = dialog
+
+        dialog.setOnDismissListener {
+            pendingSearch?.let { searchHandler.removeCallbacks(it) }
+        }
 
         listView.setOnItemClickListener { _, _, position, _ ->
-            if (position in currentEntries.indices) {
+            val row = currentRows.getOrNull(position) as? HistoryListFormatter.Row.Note ?: return@setOnItemClickListener
+            if (selectMode) {
+                if (!selectedIds.add(row.entry.id)) {
+                    selectedIds.remove(row.entry.id)
+                }
+                updateSelectionBar()
+                adapter.notifyDataSetChanged()
+            } else {
                 dialog.dismiss()
-                showHistoryDetail(currentEntries[position])
+                showHistoryDetail(row.entry)
             }
         }
 
         dialog.show()
+        val dm = resources.displayMetrics
+        dialog.window?.setLayout(
+            (dm.widthPixels * 0.94f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
     }
 
     private fun showHistoryDetail(entry: TranscriptionHistory.Entry) {

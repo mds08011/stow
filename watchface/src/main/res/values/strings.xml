@@ -15,4 +15,7 @@
     <string name="slot_weather">Weather / Left</string>
     <string name="slot_center_action">Quick action</string>
     <string name="slot_notifications">Notifications / Right</string>
+    <string name="slot_solar">Sunrise / Sunset</string>
+    <string name="slot_left_rim">Left rim bar (UV)</string>
+    <string name="slot_right_rim">Right rim bar (optional)</string>
 </resources>

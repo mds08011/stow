@@ -1572,15 +1572,6 @@ class RecordingService : Service() {
                 val text = parsed.text
                 val watchOrigin = watchOrigins.remove(file.absolutePath)
                 val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
-                if (watchOrigin != null && watchOrigin.nodeId.isNotBlank()) {
-                    WearStatusSender.send(
-                        this@RecordingService,
-                        watchOrigin.nodeId,
-                        watchOrigin.noteId,
-                        WearProtocol.STATUS_DONE,
-                        WearProtocol.previewSnippet(text)
-                    )
-                }
                 if (isWatchNote) {
                     WebhookDropClient.enqueueWatchTranscript(
                         context = this@RecordingService,
@@ -1634,6 +1625,41 @@ class RecordingService : Service() {
                 }
                 runSuccesses++
 
+                // Copy each watch note to the phone clipboard strictly BEFORE signaling
+                // STATUS_DONE back to the watch, so the wrist haptic never beats the
+                // clipboard even when multiple watch dictations are queued back-to-back.
+                var copiedWatchOnMain = false
+                if (isWatchNote) {
+                    val shouldNotifyWatch = watchOrigin != null && watchOrigin.nodeId.isNotBlank()
+                    val copyNow = !quietRun && !isRecording && text.isNotBlank() &&
+                        shouldCopyToClipboard(
+                            deferClipboard,
+                            isWatchNote = true,
+                            uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
+                        )
+                    if (copyNow) {
+                        copiedWatchOnMain = true
+                    }
+                    onMain {
+                        if (copyNow) {
+                            try {
+                                copyToClipboard(text)
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                        }
+                        if (shouldNotifyWatch && watchOrigin != null) {
+                            WearStatusSender.send(
+                                this@RecordingService,
+                                watchOrigin.nodeId,
+                                watchOrigin.noteId,
+                                WearProtocol.STATUS_DONE,
+                                WearProtocol.previewSnippet(text)
+                            )
+                        }
+                    }
+                }
+
                 // More waiting in the same run: move straight on. The screen hears about
                 // the last note only. Taking the next one and declaring the run over
                 // happen under one lock, so a recording that stops at this moment either
@@ -1678,7 +1704,9 @@ class RecordingService : Service() {
                         landedUnseen = 0
                         val uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
                         try {
-                            if (text.isNotBlank() && shouldCopyToClipboard(deferClipboard, isWatchNote, uiVisible)) {
+                            if (!copiedWatchOnMain && text.isNotBlank() &&
+                                shouldCopyToClipboard(deferClipboard, isWatchNote, uiVisible)
+                            ) {
                                 copyToClipboard(text)
                             }
                         } catch (e: Exception) {
