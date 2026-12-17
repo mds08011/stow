@@ -110,4 +110,23 @@ class PolishPresetsTest {
 
         assertEquals(listOf(clean, custom), PolishPresets.withoutRetired(stored))
     }
+
+    @Test
+    fun `a backup's custom presets are added once and the built-in is never replaced`() {
+        val clean = PolishPresets.Preset(PolishPresets.ID_CLEAN_PROSE, "Clean prose", "shipped")
+        val mine = PolishPresets.Preset("uuid-1", "Mine", "p1")
+        val here = listOf(clean, mine)
+        val backup = listOf(
+            PolishPresets.Preset(PolishPresets.ID_CLEAN_PROSE, "Clean prose", "edited elsewhere"),
+            PolishPresets.Preset("uuid-1", "Mine, renamed elsewhere", "p1 changed"),
+            PolishPresets.Preset("uuid-9", "Mine", "p1"),
+            PolishPresets.Preset("uuid-2", "Daily log", "p2"),
+            PolishPresets.Preset("task_capture", "Task capture", "retired")
+        )
+
+        val merged = PolishPresets.mergeCustom(here, backup)
+
+        assertEquals(listOf(clean, mine, PolishPresets.Preset("uuid-2", "Daily log", "p2")), merged)
+        assertEquals(merged, PolishPresets.mergeCustom(merged, backup))
+    }
 }

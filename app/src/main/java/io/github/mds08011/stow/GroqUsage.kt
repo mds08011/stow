@@ -14,17 +14,20 @@ import java.util.Locale
  *
  * Two sources, and the line on screen says which one each figure came from:
  *
- * - **Stow's own count.** Every successful request, and every second of audio sent,
- *   kept for 24 hours. Rolling windows, because Groq does not say where its day or hour
- *   starts. Audio is counted as Groq bills it, 10 seconds minimum per request. This is
- *   the only audio figure there is: Groq sends no header for audio seconds.
+ * - **Stow's own count.** Every request sent, how each one ended, and every second of
+ *   audio that was transcribed, kept for 24 hours. Rolling windows, because Groq does not
+ *   say where its day or hour starts. Audio is counted as Groq bills it, 10 seconds
+ *   minimum per request. This is the only audio figure there is: Groq sends no header
+ *   for audio seconds. Requests the watch makes on its own are added when its note syncs.
  * - **Groq's headers.** `x-ratelimit-limit-requests` and `-remaining-requests` are the
  *   requests-per-day budget for the whole organization, so they include stow-ios,
  *   stow-web, splice, sluice and Moshi on the same key. Until 12/14 the limit they report
  *   is the old, larger one, and its "used" figure refills too fast to compare with 100,
  *   so the header is shown as Groq's own "left" count. Once the header's limit is 100 or
  *   less, it is the org-wide figure and is used for the percentage whenever it is higher
- *   than Stow's own count.
+ *   than Stow's own count. The detail behind a tap shows both counts side by side, so
+ *   "who spent it" can be read off: Groq's figure is every app, Stow's is this phone and
+ *   its watch.
  *
  * Groq documents the request headers for chat. Whether Whisper responses carry them is
  * not documented; the first Whisper call settles it, and the line says so either way.
@@ -61,7 +64,16 @@ object GroqUsage {
          * next success or once it passes. Groq reports no audio use, so this is the only
          * sign of a limit Stow's own count missed, such as audio from another app.
          */
-        var refusedUntil: Long? = null
+        var refusedUntil: Long? = null,
+        /** Every request put on the wire, at the moment it was sent, the watch's included. */
+        val sent: MutableList<Long> = mutableListOf(),
+        /**
+         * Requests sent that no answer has come back for. One still in flight is here for
+         * a moment. One that stays is a request Groq may or may not have counted.
+         */
+        val open: MutableList<Long> = mutableListOf(),
+        /** How many of [sent] the watch made on its own over LTE or Wi-Fi. */
+        val watch: MutableList<Long> = mutableListOf()
     )
 
     data class HeaderSnapshot(
@@ -72,6 +84,79 @@ object GroqUsage {
     )
 
     // ---- recording -------------------------------------------------------------------
+
+    /**
+     * Records one request at the moment it goes out, before any answer. [record] closes
+     * it when Groq answers. Without this a request that timed out after the upload, or
+     * whose answer was lost, was never counted at all.
+     */
+    fun recordSent(context: Context, model: String, now: Long = System.currentTimeMillis()) {
+        synchronized(this) {
+            val state = load(context)
+            noteSent(state, model, now)
+            save(context, state)
+        }
+    }
+
+    internal fun noteSent(state: MutableMap<String, ModelState>, model: String, now: Long) {
+        val m = state.getOrPut(model.trim()) { ModelState() }
+        m.sent += now
+        m.open += now
+        prune(state, now)
+    }
+
+    /**
+     * Adds what the watch spent on a note it transcribed on its own. [requests] is how
+     * many requests it sent to each model, failed tries included. [okModel] is the model
+     * that produced the transcript, and takes the note's audio.
+     */
+    fun recordWatch(
+        context: Context,
+        okModel: String?,
+        requests: Map<String, Int>,
+        audioSeconds: Int,
+        at: Long,
+        now: Long = System.currentTimeMillis()
+    ) {
+        synchronized(this) {
+            val state = load(context)
+            noteWatch(state, okModel, requests, audioSeconds, at, now)
+            save(context, state)
+        }
+    }
+
+    internal fun noteWatch(
+        state: MutableMap<String, ModelState>,
+        okModel: String?,
+        requests: Map<String, Int>,
+        audioSeconds: Int,
+        at: Long,
+        now: Long
+    ) {
+        val time = if (at in 1..now) at else now
+        val counts = requests.mapKeys { it.key.trim() }.filterKeys { it.isNotEmpty() }.toMutableMap()
+        val ok = okModel?.trim()?.takeIf { it.isNotEmpty() }
+        // A transcript proves at least one request to its model, whatever the watch reported.
+        if (ok != null && (counts[ok] ?: 0) < 1) counts[ok] = 1
+        counts.forEach { (model, count) ->
+            val n = count.coerceIn(0, MAX_WATCH_REQUESTS_PER_NOTE)
+            if (n == 0) return@forEach
+            val m = state.getOrPut(model) { ModelState() }
+            repeat(n) {
+                m.sent += time
+                m.watch += time
+            }
+        }
+        if (ok != null) {
+            val m = state.getOrPut(ok) { ModelState() }
+            m.calls += time
+            if (audioSeconds > 0) m.audio += time to maxOf(audioSeconds, MIN_BILLED_AUDIO_SECONDS)
+        }
+        prune(state, now)
+    }
+
+    /** A note costs the watch four requests at most. Anything far past that is a bad report. */
+    private const val MAX_WATCH_REQUESTS_PER_NOTE = 50
 
     /**
      * Records one response from Groq. Headers are kept from every response, a 429
@@ -117,6 +202,9 @@ object GroqUsage {
         refusedForMs: Long = 0
     ) {
         val m = state.getOrPut(model.trim()) { ModelState() }
+        // This answer closes the oldest request still waiting for one. With none waiting,
+        // the caller did not report the send, and the answer stands for it.
+        if (m.open.isNotEmpty()) m.open.removeAt(0) else m.sent += now
         if (success) {
             m.refusedUntil = null
         } else if (refusedForMs > 0) {
@@ -140,6 +228,9 @@ object GroqUsage {
         state.values.forEach { m ->
             m.calls.removeAll { now - it >= DAY_MS }
             m.audio.removeAll { now - it.first >= DAY_MS }
+            m.sent.removeAll { now - it >= DAY_MS }
+            m.open.removeAll { now - it >= DAY_MS }
+            m.watch.removeAll { now - it >= DAY_MS }
             if (m.refusedUntil?.let { it <= now } == true) m.refusedUntil = null
         }
     }
@@ -399,18 +490,22 @@ object GroqUsage {
         clock: (Long) -> String
     ): String {
         val active = state.filter {
-            it.value.calls.isNotEmpty() || it.value.header != null || refusedUntil(it.value, now) != null
+            it.value.calls.isNotEmpty() || it.value.sent.isNotEmpty() || it.value.header != null ||
+                refusedUntil(it.value, now) != null
         }
         if (active.isEmpty()) return "Nothing sent to Groq in the last 24 hours."
         val blocks = active.toSortedMap().map { (model, m) ->
             val rows = mutableListOf<String>()
             val h = freshNewLimitHeader(m, now)
             val local = m.calls.size
-            rows += if (h != null && h.limit - h.remaining >= local) {
-                "Requests: ${h.limit - h.remaining} of ${h.limit} today, all apps (Groq)"
+            val groqCount = h != null && h.limit - h.remaining >= local
+            rows += if (groqCount) {
+                "Requests: ${h!!.limit - h.remaining} of ${h.limit} today, all apps (Groq)"
             } else {
                 "Requests: $local of $NEW_REQUESTS_PER_DAY in 24 h, Stow only"
             }
+            // Next to Groq's figure, never in place of it: the gap is the other apps.
+            stowSentRow(m, always = groqCount)?.let { rows += it }
             if (isWhisper(model)) {
                 val hour = m.audio.filter { now - it.first < HOUR_MS }.sumOf { it.second }
                 val day = m.audio.sumOf { it.second }
@@ -426,8 +521,32 @@ object GroqUsage {
             "so audio is Stow's count only, at 10 s minimum per note. Windows are rolling. " +
             "A note goes to Whisper turbo unless this note would take it past an audio limit " +
             "or Groq refused it, and then to Whisper large, and the other way round. If Groq " +
-            "refuses the model a note went to, Stow tries the other one once."
+            "refuses the model a note went to, Stow tries the other one once. Groq's request " +
+            "count covers every app on the key. \"Stow sent\" is this phone, plus what the " +
+            "watch sent on its own. \"No answer\" is a request that went out and never heard " +
+            "back, which Groq may still have counted."
         return (blocks + notes).joinToString("\n\n")
+    }
+
+    /**
+     * "Stow sent 61 in 24 h: 58 ok, 2 refused or failed, 1 no answer, 4 from the watch".
+     * The breakdown shows only what is not zero. With nothing but clean requests the row
+     * repeats the one above it, so it is left out unless [always].
+     */
+    private fun stowSentRow(m: ModelState, always: Boolean): String? {
+        val sent = m.sent.size
+        val ok = m.calls.size
+        val noAnswer = m.open.size
+        val bad = (sent - ok - noAnswer).coerceAtLeast(0)
+        val watch = m.watch.size
+        val parts = mutableListOf<String>()
+        if (bad > 0 || noAnswer > 0) parts += "$ok ok"
+        if (bad > 0) parts += "$bad refused or failed"
+        if (noAnswer > 0) parts += "$noAnswer no answer"
+        if (watch > 0) parts += "$watch from the watch"
+        if (parts.isEmpty() && !always) return null
+        val tail = if (parts.isEmpty()) "" else ": " + parts.joinToString(", ")
+        return "Stow sent $sent in 24 h$tail"
     }
 
     /** Rounded up, like the minutes, so a figure never reads lower than the limit's count. */
@@ -481,6 +600,9 @@ object GroqUsage {
                 }
                 m.headersAbsentAt?.let { put("headersAbsentAt", it) }
                 m.refusedUntil?.let { put("refusedUntil", it) }
+                put("sent", JSONArray(m.sent))
+                if (m.open.isNotEmpty()) put("open", JSONArray(m.open))
+                if (m.watch.isNotEmpty()) put("watch", JSONArray(m.watch))
             })
         }
     }.toString()
@@ -509,6 +631,15 @@ object GroqUsage {
             }
             if (o.has("headersAbsentAt")) m.headersAbsentAt = o.getLong("headersAbsentAt")
             if (o.has("refusedUntil")) m.refusedUntil = o.getLong("refusedUntil")
+            // State saved before 2.9.0 counted successes only, so those are all it sent.
+            val sent = o.optJSONArray("sent")
+            if (sent != null) {
+                for (i in 0 until sent.length()) m.sent += sent.getLong(i)
+            } else {
+                m.sent += m.calls
+            }
+            o.optJSONArray("open")?.let { a -> for (i in 0 until a.length()) m.open += a.getLong(i) }
+            o.optJSONArray("watch")?.let { a -> for (i in 0 until a.length()) m.watch += a.getLong(i) }
             out[model] = m
         }
         return out

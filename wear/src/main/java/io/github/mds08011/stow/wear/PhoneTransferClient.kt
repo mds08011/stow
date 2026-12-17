@@ -55,7 +55,9 @@ object PhoneTransferClient {
             val lastNoteId: String?,
             val lastText: String,
             val syncedToPhone: Boolean,
-            val taskCreatedOnWatch: Boolean = false
+            val taskCreatedOnWatch: Boolean = false,
+            /** Recordings Groq heard nothing in. They are finished with and saved nowhere. */
+            val noSpeechCount: Int = 0
         ) : FlushResult()
         data class Waiting(val reason: String, val remaining: Int, val sentBeforeFailure: Int) : FlushResult()
     }
@@ -144,10 +146,16 @@ object PhoneTransferClient {
         // validated network is active yet right after Bluetooth disconnects.
         val apiKey = WearConfigStore.getApiKey(appContext)
         val jargon = WearConfigStore.getJargon(appContext)
+        // A recording Groq already turned down for good is not sent to it again. It
+        // waits for the phone.
+        val direct = directCandidates(eligible)
+        if (direct.isEmpty()) {
+            return FlushResult.Waiting(nodes.missingReason, eligible.size, 0)
+        }
         val hasDirectNet = isDirectInternetAvailable(appContext) ||
             (apiKey.isNotBlank() && waitForInternetBriefly(appContext, LTE_WAKE_WAIT_MS))
         if (apiKey.isNotBlank() && hasDirectNet) {
-            return transcribeDirectlyOverInternet(appContext, eligible, apiKey, jargon, onItemSent)
+            return transcribeDirectlyOverInternet(appContext, direct, apiKey, jargon, onItemSent)
         }
 
         val reason = when {
@@ -157,6 +165,27 @@ object PhoneTransferClient {
         }
         return FlushResult.Waiting(reason, eligible.size, 0)
     }
+
+    /**
+     * A recording Groq heard nothing in is deleted on the watch only when it is this
+     * short. Anything longer might be speech too quiet to transcribe, so it is kept for
+     * the phone. Exposed for unit tests.
+     */
+    internal const val NO_SPEECH_DROP_MAX_SECONDS = 10
+
+    internal fun dropOnNoSpeech(durationSeconds: Int): Boolean =
+        durationSeconds <= NO_SPEECH_DROP_MAX_SECONDS
+
+    /** One status line for a run that transcribed some notes and heard nothing in others. */
+    internal fun noSpeechSuffix(noSpeechCount: Int): String = when {
+        noSpeechCount <= 0 -> ""
+        noSpeechCount == 1 -> " · 1 had no speech"
+        else -> " · $noSpeechCount had no speech"
+    }
+
+    /** The recordings the watch may still send to Groq on its own. Exposed for unit tests. */
+    internal fun directCandidates(items: List<WearPendingQueue.Item>): List<WearPendingQueue.Item> =
+        items.filter { !it.directRejected }
 
     private fun streamAudioToPhone(
         appContext: Context,
@@ -231,6 +260,7 @@ object PhoneTransferClient {
         var lastText = ""
         var lastTaskCreated = false
         var lastErrorReason: String? = null
+        var noSpeechCount = 0
         val vikunjaConfig = WearConfigStore.getVikunjaConfig(appContext)
 
         for (item in eligible) {
@@ -274,14 +304,21 @@ object PhoneTransferClient {
                         maxNoSpeechProb = result.parsed.maxNoSpeechProb,
                         maxCompressionRatio = result.parsed.maxCompressionRatio,
                         target = item.target,
-                        taskCreatedOnWatch = taskCreatedOnWatch
+                        taskCreatedOnWatch = taskCreatedOnWatch,
+                        // This note's requests, plus earlier ones that produced no note.
+                        groqRequests = WearProtocol.addRequests(
+                            WearAudioQueueStore.unreportedRequests(appContext),
+                            result.requests
+                        )
                     )
                     // Never delete the watch's .m4a unless the transcript commit() succeeded on disk.
                     if (!WearCompletedTranscriptStore.enqueue(appContext, completed)) {
                         Log.e(TAG, "Failed persisting completed transcript for ${item.noteId}; keeping audio")
+                        WearAudioQueueStore.addUnreportedRequests(appContext, result.requests)
                         val remaining = WearAudioQueueStore.waitingCount(appContext)
                         return FlushResult.Waiting("Storage full on watch", remaining, doneCount)
                     }
+                    WearAudioQueueStore.clearUnreportedRequests(appContext)
                     WearAudioQueueStore.acknowledgeById(appContext, item.noteId)
                     awaitingAckAtElapsed.remove(item.noteId)
                     attemptedBluetoothNoteIds.remove(item.noteId)
@@ -293,13 +330,33 @@ object PhoneTransferClient {
                     onItemSent(item)
                     Log.i(TAG, "Transcribed watch note ${item.noteId} directly via ${result.model}")
                 }
+                is GroqWhisperClient.Result.NoSpeech -> {
+                    // Groq listened and heard nothing. Until 2.9.0 this stayed queued as a
+                    // failure, blocked every note behind it and was sent again on every
+                    // flush, a request each time. It is finished: nothing to save.
+                    // A few seconds of nothing is a stray tap and is dropped. A longer one
+                    // is parked instead: the watch does not send it to Groq again, and the
+                    // phone gets one more try at it over Bluetooth before it is let go.
+                    WearAudioQueueStore.addUnreportedRequests(appContext, result.requests)
+                    if (dropOnNoSpeech(item.durationSeconds)) {
+                        WearAudioQueueStore.acknowledgeById(appContext, item.noteId)
+                        awaitingAckAtElapsed.remove(item.noteId)
+                        attemptedBluetoothNoteIds.remove(item.noteId)
+                        Log.i(TAG, "No speech in watch note ${item.noteId}; dropped it")
+                    } else {
+                        WearAudioQueueStore.markDirectRejected(appContext, item.noteId)
+                        Log.i(TAG, "No speech in watch note ${item.noteId} (${item.durationSeconds}s); kept for the phone")
+                    }
+                    noSpeechCount++
+                }
                 is GroqWhisperClient.Result.Failure -> {
                     Log.w(TAG, "Direct Groq upload failed for ${item.noteId}: ${result.message}")
+                    WearAudioQueueStore.addUnreportedRequests(appContext, result.requests)
                     lastErrorReason = result.message
-                    val isItemSpecificPermanent = !result.retryable &&
-                        !result.message.contains("API key", ignoreCase = true)
-                    if (isItemSpecificPermanent) {
-                        // Skip oversized/corrupt single item so later notes are never stranded.
+                    if (result.itemSpecific && !result.retryable) {
+                        // This one recording is the problem. Park it so it is not sent to
+                        // Groq again, and carry on so later notes are never stranded.
+                        WearAudioQueueStore.markDirectRejected(appContext, item.noteId)
                         continue
                     }
                     val remaining = WearAudioQueueStore.waitingCount(appContext)
@@ -308,7 +365,7 @@ object PhoneTransferClient {
             }
         }
 
-        if (doneCount == 0 && lastErrorReason != null) {
+        if (doneCount == 0 && noSpeechCount == 0 && lastErrorReason != null) {
             val remaining = WearAudioQueueStore.waitingCount(appContext)
             return FlushResult.Waiting(lastErrorReason, remaining, 0)
         }
@@ -332,7 +389,8 @@ object PhoneTransferClient {
             lastNoteId = lastNoteId,
             lastText = lastText,
             syncedToPhone = syncedLastNote,
-            taskCreatedOnWatch = lastTaskCreated
+            taskCreatedOnWatch = lastTaskCreated,
+            noSpeechCount = noSpeechCount
         )
     }
 

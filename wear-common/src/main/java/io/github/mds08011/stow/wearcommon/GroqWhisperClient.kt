@@ -36,9 +36,38 @@ object GroqWhisperClient {
         val maxCompressionRatio: Double?
     )
 
+    /**
+     * Every result carries [requests]: how many requests this call put on the wire, by
+     * model, whatever became of them. Phone Stow adds them to its usage count.
+     */
     sealed class Result {
-        data class Success(val parsed: ParsedTranscript, val model: String) : Result()
-        data class Failure(val message: String, val retryable: Boolean) : Result()
+        abstract val requests: Map<String, Int>
+
+        data class Success(
+            val parsed: ParsedTranscript,
+            val model: String,
+            override val requests: Map<String, Int> = emptyMap()
+        ) : Result()
+
+        /**
+         * Groq answered and heard nothing. The recording is finished with: sending the
+         * same audio again gives the same answer and costs another request.
+         */
+        data class NoSpeech(
+            val model: String,
+            override val requests: Map<String, Int> = emptyMap()
+        ) : Result()
+
+        /**
+         * [itemSpecific] means this one recording is the problem, such as one too large to
+         * send, so the ones behind it are still worth trying. A rejected key is not.
+         */
+        data class Failure(
+            val message: String,
+            val retryable: Boolean,
+            val itemSpecific: Boolean = false,
+            override val requests: Map<String, Int> = emptyMap()
+        ) : Result()
     }
 
     private val client: OkHttpClient by lazy {
@@ -113,49 +142,102 @@ object GroqWhisperClient {
     }
 
     /**
+     * True when [body] is a well-formed answer whose transcript is empty: Groq listened
+     * and heard no speech. A body that does not parse, or has no `text` at all, is a
+     * broken answer and not this.
+     */
+    fun isNoSpeech(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val json = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            return false
+        }
+        if (!json.has("text") || json.isNull("text")) return false
+        val text = json.opt("text") as? String ?: return false
+        return text.isBlank()
+    }
+
+    /**
      * Blocking transcription call for background worker threads.
      * Tries [MODEL_TURBO] first (with one transient network retry) and falls back to
      * [MODEL_LARGE] once on HTTP 429.
      */
     fun transcribeBlocking(file: File, apiKey: String, jargon: String): Result {
         if (!file.exists() || file.length() == 0L) {
-            return Result.Failure("Saved audio missing", retryable = false)
+            return Result.Failure("Saved audio missing", retryable = false, itemSpecific = true)
         }
         if (file.length() > MAX_UPLOAD_BYTES) {
-            return Result.Failure("Recording too large (>24 MB)", retryable = false)
+            return Result.Failure("Recording too large (>24 MB)", retryable = false, itemSpecific = true)
         }
         if (apiKey.isBlank()) {
             return Result.Failure("Sync API key from phone Stow", retryable = true)
         }
 
-        val first = executeModel(file, apiKey, jargon, MODEL_TURBO)
-        if (first is ModelOutcome.RateLimited) {
-            return when (val fallback = executeModel(file, apiKey, jargon, MODEL_LARGE)) {
-                is ModelOutcome.Ok -> Result.Success(fallback.parsed, MODEL_LARGE)
-                is ModelOutcome.RateLimited ->
-                    Result.Failure("Groq rate limit — retry later", retryable = true)
-                is ModelOutcome.Fail -> Result.Failure(fallback.message, fallback.retryable)
-            }
+        val requests = LinkedHashMap<String, Int>()
+        val first = executeModel(file, apiKey, jargon, MODEL_TURBO, requests)
+        val (last, model) = if (first is ModelOutcome.RateLimited) {
+            executeModel(file, apiKey, jargon, MODEL_LARGE, requests) to MODEL_LARGE
+        } else {
+            first to MODEL_TURBO
         }
-        return when (first) {
-            is ModelOutcome.Ok -> Result.Success(first.parsed, MODEL_TURBO)
-            is ModelOutcome.Fail -> Result.Failure(first.message, first.retryable)
+        return resultFor(last, model, requests)
+    }
+
+    /** What one model's last word means for the recording. Exposed for unit tests. */
+    internal fun resultFor(outcome: ModelOutcome, model: String, requests: Map<String, Int>): Result =
+        when (outcome) {
+            is ModelOutcome.Ok -> Result.Success(outcome.parsed, model, requests)
+            is ModelOutcome.NoSpeech -> Result.NoSpeech(model, requests)
             is ModelOutcome.RateLimited ->
-                Result.Failure("Groq rate limit — retry later", retryable = true)
+                Result.Failure("Groq rate limit — retry later", retryable = true, requests = requests)
+            is ModelOutcome.Fail ->
+                Result.Failure(outcome.message, outcome.retryable, outcome.itemSpecific, requests)
+        }
+
+    /**
+     * What a 2xx-or-not answer from Groq means, before any retry. Exposed for unit tests
+     * so the blank-transcript rule can be checked without a network.
+     */
+    internal fun outcomeFor(status: Int, body: String): ModelOutcome = when {
+        status == 429 -> ModelOutcome.RateLimited
+        status == 401 || status == 403 ->
+            ModelOutcome.Fail("Groq key rejected — check phone", retryable = false)
+        status == 413 -> ModelOutcome.Fail("Recording too large", retryable = false, itemSpecific = true)
+        status >= 500 -> ModelOutcome.Fail("Groq server error ($status)", retryable = true)
+        // A timeout or a clash on Groq's side says nothing about the recording.
+        status == 408 || status == 409 || status == 425 ->
+            ModelOutcome.Fail("Groq error $status", retryable = true)
+        // The model or the address is gone. That stops every recording, not this one.
+        status == 404 -> ModelOutcome.Fail("Groq error 404", retryable = false)
+        status !in 200..299 -> ModelOutcome.Fail("Groq error $status", retryable = false, itemSpecific = true)
+        else -> {
+            val parsed = parseVerboseJson(body)
+            when {
+                parsed != null -> ModelOutcome.Ok(parsed)
+                isNoSpeech(body) -> ModelOutcome.NoSpeech
+                else -> ModelOutcome.Fail("Empty response from Groq", retryable = true)
+            }
         }
     }
 
-    private sealed class ModelOutcome {
+    internal sealed class ModelOutcome {
         data class Ok(val parsed: ParsedTranscript) : ModelOutcome()
         object RateLimited : ModelOutcome()
-        data class Fail(val message: String, val retryable: Boolean) : ModelOutcome()
+        object NoSpeech : ModelOutcome()
+        data class Fail(
+            val message: String,
+            val retryable: Boolean,
+            val itemSpecific: Boolean = false
+        ) : ModelOutcome()
     }
 
     private fun executeModel(
         file: File,
         apiKey: String,
         jargon: String,
-        model: String
+        model: String,
+        requests: MutableMap<String, Int>
     ): ModelOutcome {
         val request = try {
             buildRequest(file, apiKey, jargon, model)
@@ -165,25 +247,12 @@ object GroqWhisperClient {
 
         var lastIoError: IOException? = null
         for (attempt in 0..1) {
+            // Counted as it goes out: a request whose answer is lost may still be charged.
+            requests[model] = (requests[model] ?: 0) + 1
             try {
                 client.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
-                    if (response.code == 429) return ModelOutcome.RateLimited
-                    if (response.code == 401 || response.code == 403) {
-                        return ModelOutcome.Fail("Groq key rejected — check phone", retryable = false)
-                    }
-                    if (response.code == 413) {
-                        return ModelOutcome.Fail("Recording too large", retryable = false)
-                    }
-                    if (response.code >= 500) {
-                        return ModelOutcome.Fail("Groq server error (${response.code})", retryable = true)
-                    }
-                    if (!response.isSuccessful) {
-                        return ModelOutcome.Fail("Groq error ${response.code}", retryable = false)
-                    }
-                    val parsed = parseVerboseJson(body)
-                        ?: return ModelOutcome.Fail("Empty response from Groq", retryable = true)
-                    return ModelOutcome.Ok(parsed)
+                    return outcomeFor(response.code, body)
                 }
             } catch (e: IOException) {
                 lastIoError = e

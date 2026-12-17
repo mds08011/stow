@@ -214,6 +214,52 @@ object PolishPresets {
 
     // endregion
 
+    // region Backup
+
+    /** Every preset except the built-in, as `id`, `name`, `prompt` objects, for a backup. */
+    fun exportCustom(context: Context): JSONArray {
+        val array = JSONArray()
+        getAll(context).filter { !it.isBuiltIn }.forEach { preset ->
+            array.put(
+                JSONObject().apply {
+                    put("id", preset.id)
+                    put("name", preset.name)
+                    put("prompt", preset.prompt)
+                }
+            )
+        }
+        return array
+    }
+
+    /**
+     * Adds the presets of a backup that are not here already, matched by id and then by
+     * name and prompt. Nothing here is changed. Returns how many were added.
+     */
+    @Synchronized
+    fun importCustom(context: Context, backup: JSONArray?): Int {
+        if (backup == null || backup.length() == 0) return 0
+        val all = getAll(context).toMutableList()
+        val merged = mergeCustom(all, parse(backup.toString()))
+        if (merged.size == all.size) return 0
+        save(context, merged)
+        return merged.size - all.size
+    }
+
+    /** Exposed for unit tests: the rule behind [importCustom]. */
+    internal fun mergeCustom(existing: List<Preset>, incoming: List<Preset>): List<Preset> {
+        val merged = existing.toMutableList()
+        for (preset in withoutRetired(incoming)) {
+            if (preset.id == ID_CLEAN_PROSE) continue
+            val known = merged.any {
+                it.id == preset.id || (it.name == preset.name && it.prompt == preset.prompt)
+            }
+            if (!known) merged.add(preset)
+        }
+        return merged
+    }
+
+    // endregion
+
     // region Selection
 
     private fun getSelectedId(context: Context): String? =

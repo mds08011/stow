@@ -212,6 +212,19 @@ class WearAudioListenerService : WearableListenerService() {
             },
             onCommitted = { entryId ->
                 WearConfigSync.sync(appContext)
+                // The watch sent these to Groq itself. Counted once, here, past the
+                // duplicate check, so a replayed sync never counts them twice.
+                try {
+                    GroqUsage.recordWatch(
+                        appContext,
+                        okModel = transcript.model.ifBlank { null },
+                        requests = transcript.groqRequests,
+                        audioSeconds = transcript.durationSeconds,
+                        at = transcript.timestampMillis
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "watch usage record failed", e)
+                }
                 Log.i(TAG, "Synced standalone watch note ${transcript.noteId} into History ($entryId)")
                 if (!existedBeforeSync) {
                     dispatchStandaloneToMain(appContext, transcript, entryId)

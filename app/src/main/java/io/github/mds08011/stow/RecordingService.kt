@@ -21,13 +21,15 @@ import io.github.mds08011.stow.wearcommon.WearProtocol
 import okhttp3.*
 import java.io.File
 import java.io.IOException
-import java.util.Locale
 
 class RecordingService : Service() {
 
     private var mediaRecorder: MediaRecorder? = null
     private var audioFile: File? = null
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** One long recording at a time goes to Groq piece by piece on this thread. */
+    private val pieceExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     /** The newest start command seen. See [stopIfIdle]. */
     private var lastStartId = 0
     /**
@@ -199,8 +201,15 @@ class RecordingService : Service() {
             else -> 0L
         }
 
-        /** Groq's free tier rejects larger uploads; stay clear of the 25 MB ceiling. */
+        /**
+         * Groq refuses a file over about 25 MB. A recording under this may still go in
+         * one request, which is the fallback when it cannot be cut into pieces.
+         */
         private const val MAX_UPLOAD_BYTES = 24L * 1024 * 1024
+
+        private const val CANNOT_SPLIT_MESSAGE =
+            "Stow could not split this recording into pieces. The audio was kept."
+
         const val AUDIO_FILE_PREFIX = "audio_"
         const val WATCH_FILE_PREFIX = "audio_watch_"
         const val AUDIO_FILE_SUFFIX = ".m4a"
@@ -252,12 +261,28 @@ class RecordingService : Service() {
                 .coerceAtMost(MAX_RETRY_WAIT_SECONDS)
         }
 
+        /**
+         * Groq's own sentence from an error body, for a refusal whose status alone does
+         * not say which limit was hit. Empty when the body does not carry one.
+         */
+        internal fun groqSaid(body: String?): String {
+            if (body.isNullOrBlank()) return ""
+            val message = try {
+                val error = org.json.JSONObject(body).optJSONObject("error")
+                if (error == null || error.isNull("message")) "" else error.optString("message", "")
+            } catch (e: Exception) {
+                ""
+            }.trim()
+            if (message.isEmpty()) return ""
+            return "\nGroq said: " + if (message.length <= 240) message else message.take(240).trimEnd() + "…"
+        }
+
         /** Turns a non-2xx into something worth reading, rather than a status plus JSON. */
         fun describeApiError(status: Int, body: String?): String = when {
             status == 401 || status == 403 ->
                 "Your Groq API key was rejected. Check it in Settings."
             status == 413 ->
-                "Recording is too large for Groq to accept (limit ~25 MB)."
+                "Groq refused this recording as too large. The audio was kept." + groqSaid(body)
             status == 429 ->
                 "Groq rate limit reached on both Whisper models. The audio was kept — retry when the timer runs out."
             status >= 500 ->
@@ -271,6 +296,17 @@ class RecordingService : Service() {
         /** getRoutedDevice() is briefly null right after start(); retry once. */
         private const val ROUTE_RETRY_DELAY_MILLIS = 150L
         private const val TAG = "StowAudio"
+
+        /** For the screen, and for the watch's one status line. */
+        private const val NO_SPEECH_MESSAGE = "No speech heard. Nothing was saved."
+        private const val NO_SPEECH_SHORT = "No speech heard"
+
+        /** Under the audio folder: the progress of recordings sent in pieces. */
+        private const val PIECES_DIR_NAME = "pieces"
+
+        /** A recording's stated length and its last frame differ by a little. */
+        private const val PIECE_END_SLACK_MS = 2_000L
+        private const val NO_SPEECH_WAITING = "A waiting note had no speech in it. Nothing was saved."
 
         /** Raw verbose_json bodies, kept for troubleshooting a bad transcription. */
         const val RESPONSES_DIR = "responses"
@@ -1038,8 +1074,7 @@ class RecordingService : Service() {
         } else {
             edit.remove(PREF_FAILED_RETRY_AT)
         }
-        // Null keeps what the last failure said: a recording too large to send says
-        // nothing about the others waiting, which a quiet run sends without it.
+        // Null keeps what the last failure said.
         autoSend?.let { edit.putBoolean(PREF_FAILED_AUTO_SEND, it) }
         edit.apply()
     }
@@ -1114,6 +1149,74 @@ class RecordingService : Service() {
                 // only sign: until 2.8.6 a failure while away waited silently for a reopen.
                 if (!prefs().getBoolean(PREF_UI_VISIBLE, false)) {
                     showUploadFailedNotification(earlier + message)
+                }
+            }
+            stopIfIdle()
+        }
+    }
+
+    /**
+     * A recording Groq heard no speech in is finished with, not failed. It leaves the
+     * queue, nothing is saved to History, and the run carries on with whatever is behind
+     * it. The audio file is not deleted here: it ages out with the other kept recordings.
+     */
+    private fun finishNoSpeech(file: File) {
+        val origin = watchOrigins.remove(file.absolutePath)
+        try {
+            routes.remove(file.absolutePath)
+            clearUploadFailure(file)
+            clearRecordingPending(file)
+            cleanupAudioCache(keepPath = null)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        // The watch gave up its copy when the phone took the audio, so this is only for
+        // its status line. Not STATUS_DONE: there is no transcript to show or buzz for.
+        if (origin != null && origin.nodeId.isNotBlank()) {
+            WearStatusSender.send(this, origin.nodeId, origin.noteId, WearProtocol.STATUS_ERROR, NO_SPEECH_SHORT)
+        }
+
+        val next = synchronized(chainLock) {
+            var candidate = retryRun.poll()
+            while (candidate != null && !File(candidate.path).exists()) {
+                candidate = retryRun.poll()
+            }
+            if (candidate == null) uploadInFlight = false
+            candidate
+        }
+        if (next != null) {
+            sendAudioToGroq(File(next.path), next.durationSeconds)
+            return
+        }
+        releaseUploadWakeLock()
+
+        val landed = runSuccesses
+        onMain {
+            settleLiveState()
+            if (isRecording || uploadInFlight) {
+                // A newer recording, or its upload, has the screen. There is nothing of
+                // this one to show. Earlier notes of the run are in History.
+                landedUnseen += landed
+            } else if (quietRun) {
+                quietRun = false
+                val batch = landed + landedUnseen
+                landedUnseen = 0
+                // With nothing else landed, the toast is the only word on where the
+                // waiting note went.
+                sendQuietDone(failed = false, text = if (batch == 0) NO_SPEECH_WAITING else null, count = batch)
+            } else {
+                val earlierCount = landed + landedUnseen
+                landedUnseen = 0
+                val earlier = when (earlierCount) {
+                    0 -> ""
+                    1 -> "1 earlier note was transcribed and saved to History.\n"
+                    else -> "$earlierCount earlier notes were transcribed and saved to History.\n"
+                }
+                broadcastState(STATE_ERROR, earlier + NO_SPEECH_MESSAGE)
+                // Away from the screen this is the only sign, as for a failed upload. A
+                // watch note already says so on the watch.
+                if (origin == null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                    showNoSpeechNotification()
                 }
             }
             stopIfIdle()
@@ -1254,19 +1357,9 @@ class RecordingService : Service() {
             return
         }
 
-        // A recording over the size limit can never be sent as it is, so it does not get
-        // to hold up the ones that can. If nothing else is waiting it goes first anyway,
-        // and sendAudioToGroq reports why.
-        val sendable = present.filter { File(it.path).length() <= MAX_UPLOAD_BYTES }
-        if (quiet && sendable.isEmpty()) {
-            // Only recordings too large to send are waiting. Sending one without a tap
-            // would only fail again, so it is left for a tap, which says why.
-            prefs.edit().putBoolean(PREF_FAILED_AUTO_SEND, false).apply()
-            sendQuietDone(failed = false)
-            stopIfIdle()
-            return
-        }
-        val run = if (sendable.isEmpty()) present.take(1) else sendable
+        // A recording that goes in pieces takes the longest and is the likeliest to stop
+        // at a rate limit, so it goes after the ones that take one request each.
+        val run = present.sortedBy { goesInPieces(File(it.path), it.durationSeconds) }
         for (queued in run) {
             if (queued.watchNoteId.isNotBlank() && !watchOrigins.containsKey(queued.path)) {
                 watchOrigins[queued.path] = WatchOrigin(
@@ -1404,7 +1497,9 @@ class RecordingService : Service() {
         durationSeconds: Int,
         attempt: Int = 0,
         model: String? = null,
-        switched: Boolean = false
+        switched: Boolean = false,
+        /** Sent in one request whatever its size: cutting it into pieces did not work. */
+        whole: Boolean = false
     ) {
         acquireUploadWakeLock()
 
@@ -1424,18 +1519,9 @@ class RecordingService : Service() {
             return
         }
 
-        if (file.length() > MAX_UPLOAD_BYTES) {
-            val megabytes = file.length().toDouble() / (1024 * 1024)
-            failUpload(
-                file,
-                durationSeconds,
-                String.format(
-                    Locale.getDefault(),
-                    "Recording too large to upload (%.1f MB — limit ~25 MB). The audio was kept; try splitting long recordings.",
-                    megabytes
-                ),
-                autoSend = null
-            )
+        // Too long or too large for one request, or already part way through: in pieces.
+        if (!whole && attempt == 0 && model == null && shouldSendInPieces(file, durationSeconds)) {
+            sendInPieces(file, durationSeconds)
             return
         }
 
@@ -1465,6 +1551,14 @@ class RecordingService : Service() {
             return
         }
 
+        // Counted as it goes out. An upload that times out after Groq has the audio, or an
+        // answer lost on the way back, may still have been charged.
+        try {
+            GroqUsage.recordSent(this, chosen)
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "usage record failed", e)
+        }
+
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 // One automatic retry: field connectivity drops out for a moment far more
@@ -1472,7 +1566,14 @@ class RecordingService : Service() {
                 // has to stay alive to make the second attempt.
                 if (attempt == 0) {
                     mainHandler.postDelayed({
-                        sendAudioToGroq(file, durationSeconds, attempt = 1, model = chosen, switched = switched)
+                        sendAudioToGroq(
+                            file,
+                            durationSeconds,
+                            attempt = 1,
+                            model = chosen,
+                            switched = switched,
+                            whole = whole
+                        )
                     }, RETRY_DELAY_MILLIS)
                     return
                 }
@@ -1530,7 +1631,21 @@ class RecordingService : Service() {
                         }
                         if (!otherRefused) {
                             android.util.Log.i(TAG, "429 from $chosen, trying $other")
-                            sendAudioToGroq(file, durationSeconds, model = other, switched = true)
+                            sendAudioToGroq(file, durationSeconds, model = other, switched = true, whole = whole)
+                            return
+                        }
+                    }
+                    // Groq will not take it whole. Whatever limit it hit, half is under it
+                    // more often than not, and nothing is lost by trying.
+                    if (response.code == 413 && !whole) {
+                        val pieceMaxMs = try {
+                            AudioSplitter.durationMs(file)?.let { AudioPieces.pieceMaxAfterRefusal(it) }
+                        } catch (e: Exception) {
+                            null
+                        }
+                        if (pieceMaxMs != null) {
+                            android.util.Log.i(TAG, "413 for the whole recording, sending it in pieces")
+                            sendInPieces(file, durationSeconds, pieceMaxMs)
                             return
                         }
                     }
@@ -1557,256 +1672,696 @@ class RecordingService : Service() {
                     return
                 }
 
-                // Save history here, not in the UI: the activity may already be stopped
-                // (screen off, another app) and would never receive the broadcast, which
-                // used to lose the transcription outright. MainActivity updates this same
-                // entry with polished/edited text later.
-                val parsed: TranscriptionResponse.Parsed
-                val entry: TranscriptionHistory.Entry?
-                try {
-                    parsed = TranscriptionResponse.parse(responseBody) ?: run {
-                        failUpload(file, durationSeconds, "Error parsing response")
-                        return
-                    }
-                    val route = routes[file.absolutePath] ?: if (isWatchAudioFile(file.absolutePath)) {
-                        WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
-                    } else {
-                        null
-                    }
-                    val originForTimestamp = watchOrigins[file.absolutePath]
-                    val sourceWatchNoteId = originForTimestamp?.noteId?.takeIf { it.isNotBlank() }
-                        ?: extractWatchNoteId(file.absolutePath)
-                    val capturedAt = originForTimestamp?.recordedAtMillis?.takeIf { it > 0L }
-                        ?: System.currentTimeMillis()
-                    entry = TranscriptionHistory.add(
-                        context = this@RecordingService,
-                        rawText = parsed.text,
-                        polishedText = null,
-                        durationSeconds = durationSeconds,
-                        timestampMillis = capturedAt,
-                        routeLabel = route?.first,
-                        routeSampleRate = route?.second,
-                        avgLogprob = parsed.avgLogprob,
-                        maxNoSpeechProb = parsed.maxNoSpeechProb,
-                        maxCompressionRatio = parsed.maxCompressionRatio,
-                        audioPath = file.absolutePath,
-                        model = chosen,
-                        sourceNoteId = sourceWatchNoteId
-                    )
+                // Groq listened and heard nothing. Until 2.9.0 this went back to the Retry
+                // queue as "Error parsing response" and cost a request on every retry.
+                if (TranscriptionResponse.isNoSpeech(responseBody)) {
+                    finishNoSpeech(file)
+                    return
+                }
+
+                val parsed = try {
+                    TranscriptionResponse.parse(responseBody)
                 } catch (e: Exception) {
-                    // Nothing was saved, so the recording goes back in the queue.
+                    null
+                }
+                if (parsed == null) {
                     failUpload(file, durationSeconds, "Error parsing response")
                     return
                 }
-                val text = parsed.text
-                val watchOrigin = watchOrigins.remove(file.absolutePath)
-                val effectiveWatchNoteId = watchOrigin?.noteId?.takeIf { it.isNotBlank() }
-                    ?: extractWatchNoteId(file.absolutePath)
-                val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
+                finishTranscribed(file, durationSeconds, chosen, parsed, responseBody)
+            }
+        })
+    }
+
+    // region A recording sent in pieces
+
+    /** Where the progress of a recording sent in pieces is kept between tries. */
+    private fun pieceProgressFile(file: File): File =
+        File(File(audioDir(this), PIECES_DIR_NAME).apply { mkdirs() }, file.name + ".json")
+
+    /**
+     * Whether [file] has to go to Groq in pieces. The queue's own length is trusted when
+     * it has one. A large recording of unknown length is measured.
+     */
+    private fun goesInPieces(file: File, durationSeconds: Int): Boolean = try {
+        val bytes = file.length()
+        val seconds = if (durationSeconds > 0 || bytes <= AudioPieces.MEASURE_OVER_BYTES) {
+            durationSeconds
+        } else {
+            ((AudioSplitter.durationMs(file) ?: 0L) / 1000).toInt()
+        }
+        AudioPieces.needsSplitting(bytes, seconds)
+    } catch (e: Exception) {
+        false
+    }
+
+    /** As [goesInPieces], and also a recording already part way through its pieces. */
+    private fun shouldSendInPieces(file: File, durationSeconds: Int): Boolean = try {
+        pieceProgressFile(file).exists() || goesInPieces(file, durationSeconds)
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * Sends a long recording piece by piece, off the caller's thread. [maxPieceMs] is set
+     * when Groq has just refused the whole recording and a shorter piece is to be tried.
+     */
+    private fun sendInPieces(file: File, durationSeconds: Int, maxPieceMs: Long? = null) {
+        acquireUploadWakeLock()
+        // Set once the joined note has been handed over for saving. A fault after that
+        // must not put a recording that is already in History back in the queue.
+        val handedOver = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            pieceExecutor.execute {
+                try {
+                    runPieces(file, durationSeconds, maxPieceMs, handedOver)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "sending in pieces failed", e)
+                    if (!handedOver.get()) {
+                        failUpload(file, durationSeconds, CANNOT_SPLIT_MESSAGE, autoSend = false)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            failUpload(file, durationSeconds, CANNOT_SPLIT_MESSAGE, autoSend = false)
+        }
+    }
+
+    /** What one piece came to. */
+    private sealed class PieceResult {
+        /** Transcribed. [parsed] is null when Groq heard no speech in the piece. */
+        class Done(val parsed: TranscriptionResponse.Parsed?, val model: String) : PieceResult()
+
+        /** Groq refused the piece as too large. */
+        class TooLarge(val body: String?) : PieceResult()
+
+        /**
+         * The run stops here. The pieces done so far are kept. [pieceRejected] means Groq
+         * turned the piece itself down, as it would a file it cannot read.
+         */
+        class Stop(
+            val message: String,
+            val waitSeconds: Long,
+            val autoSend: Boolean,
+            val pieceRejected: Boolean = false
+        ) : PieceResult()
+    }
+
+    /**
+     * The splitting did not work for this recording. When nothing of it is transcribed
+     * yet and it is small enough for one request, it goes whole, as every recording did
+     * before pieces, and Groq decides. Otherwise it stays in the queue with [message].
+     */
+    private fun cannotSplit(
+        file: File,
+        durationSeconds: Int,
+        progress: AudioPieces.Progress,
+        progressFile: File,
+        message: String
+    ) {
+        if (progress.pieces.isEmpty() && file.length() <= MAX_UPLOAD_BYTES) {
+            android.util.Log.i(TAG, "could not send in pieces, sending whole: $message")
+            progressFile.delete()
+            sendAudioToGroq(file, durationSeconds, whole = true)
+        } else {
+            failUpload(file, durationSeconds, message, autoSend = false)
+        }
+    }
+
+    private fun runPieces(
+        file: File,
+        durationSeconds: Int,
+        forcedMaxPieceMs: Long?,
+        handedOver: java.util.concurrent.atomic.AtomicBoolean
+    ) {
+        val progressFile = pieceProgressFile(file)
+        dropStalePieceProgress(keep = progressFile)
+        var progress = AudioPieces.decode(
+            try { progressFile.takeIf { it.exists() }?.readText() } catch (e: Exception) { null },
+            file.length(),
+            file.lastModified()
+        ) ?: AudioPieces.Progress(file.length(), file.lastModified())
+
+        val totalMs = AudioSplitter.durationMs(file)
+        if (totalMs == null) {
+            cannotSplit(
+                file,
+                durationSeconds,
+                progress,
+                progressFile,
+                "Stow could not read this recording to split it. The audio was kept."
+            )
+            return
+        }
+        progress = progress.copy(
+            maxPieceMs = AudioPieces.startingPieceMs(progress.maxPieceMs, forcedMaxPieceMs, totalMs)
+        )
+        // Written before the first piece goes, so a retry knows this recording goes in
+        // pieces even when Groq has already refused it whole.
+        savePieceProgress(progressFile, progress)
+
+        val pieceDir = File(cacheDir, PIECES_DIR_NAME).apply { mkdirs() }
+        // One run at a time uses this folder, so anything in it was left by a run that died.
+        pieceDir.listFiles()?.forEach { it.delete() }
+        val pieceFile = File(pieceDir, "piece_" + file.name)
+        try {
+            while (totalMs - progress.doneUntilMs > PIECE_END_SLACK_MS) {
+                if (!isNetworkAvailable()) {
+                    failUpload(
+                        file,
+                        durationSeconds,
+                        AudioPieces.stoppedNote(progress, totalMs) + "Error: No active internet connection found.",
+                        autoSend = true
+                    )
+                    return
+                }
+                val startMs = progress.doneUntilMs
+                val plannedEnd = AudioPieces.targetEnd(startMs, totalMs, progress.maxPieceMs)
+                val endMs = if (plannedEnd >= totalMs) {
+                    totalMs
+                } else {
+                    // At a pause when there is one close by, so no word is cut in two. Not
+                    // past the piece limit: after a refusal the limit is the whole point.
+                    val pause = try {
+                        AudioPieces.quietestCut(
+                            AudioSplitter.levelsAround(file, plannedEnd, AudioPieces.QUIET_SEARCH_MS),
+                            plannedEnd
+                        )
+                    } catch (e: Exception) {
+                        null
+                    }
+                    pause?.takeIf {
+                        it > startMs + AudioPieces.MIN_TAIL_MS &&
+                            it <= startMs + progress.maxPieceMs &&
+                            it < totalMs
+                    } ?: plannedEnd
+                }
+                val cut = try {
+                    AudioSplitter.cut(file, startMs, endMs, pieceFile, AudioPieces.PIECE_MAX_BYTES)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "could not cut a piece", e)
+                    cannotSplit(
+                        file,
+                        durationSeconds,
+                        progress,
+                        progressFile,
+                        AudioPieces.stoppedNote(progress, totalMs) + CANNOT_SPLIT_MESSAGE
+                    )
+                    return
+                }
+                // The audio ran out before the file said it would. Settled below.
+                if (cut.bytes == 0L || cut.endMs <= startMs) break
+                val pieceSeconds = ((cut.endMs - startMs + 999) / 1000).toInt().coerceAtLeast(1)
+
+                when (val result = transcribePiece(pieceFile, pieceSeconds)) {
+                    is PieceResult.Done -> {
+                        progress = progress.plus(
+                            AudioPieces.Piece(
+                                endMs = cut.endMs,
+                                model = result.model,
+                                text = result.parsed?.text.orEmpty(),
+                                avgLogprob = result.parsed?.avgLogprob,
+                                maxNoSpeechProb = result.parsed?.maxNoSpeechProb,
+                                maxCompressionRatio = result.parsed?.maxCompressionRatio
+                            )
+                        )
+                        savePieceProgress(progressFile, progress)
+                    }
+                    is PieceResult.TooLarge -> {
+                        val smaller = AudioPieces.halved(progress.maxPieceMs)
+                        if (smaller == null) {
+                            failUpload(
+                                file,
+                                durationSeconds,
+                                AudioPieces.stoppedNote(progress, totalMs) + describeApiError(413, result.body),
+                                autoSend = false
+                            )
+                            return
+                        }
+                        progress = progress.copy(maxPieceMs = smaller)
+                        savePieceProgress(progressFile, progress)
+                    }
+                    is PieceResult.Stop -> {
+                        if (result.pieceRejected && progress.pieces.isEmpty() && file.length() <= MAX_UPLOAD_BYTES) {
+                            // Groq would not read the first piece. The cutting may be at
+                            // fault, so the recording goes as it was recorded.
+                            cannotSplit(file, durationSeconds, progress, progressFile, result.message)
+                            return
+                        }
+                        failUpload(
+                            file,
+                            durationSeconds,
+                            AudioPieces.stoppedNote(progress, totalMs) + result.message,
+                            result.waitSeconds,
+                            autoSend = result.autoSend
+                        )
+                        return
+                    }
+                }
+            }
+        } finally {
+            pieceFile.delete()
+        }
+
+        // Anything short of the whole recording is a failure, never a shorter note: the
+        // audio stays in the queue and the pieces done stay on record.
+        if (progress.pieces.isEmpty() || totalMs - progress.doneUntilMs > PIECE_END_SLACK_MS) {
+            cannotSplit(
+                file,
+                durationSeconds,
+                progress,
+                progressFile,
+                AudioPieces.stoppedNote(progress, totalMs) +
+                    "Stow could not read this recording to the end. The audio was kept."
+            )
+            return
+        }
+        val parsed = AudioPieces.combined(progress.pieces)
+        if (parsed == null) {
+            // Groq heard nothing in any piece. For a recording sent whole that is taken
+            // as silence, because Groq heard the recording itself. Here it heard pieces
+            // Stow cut, so it is not taken on trust: the recording goes whole if it can,
+            // and otherwise stays in the queue.
+            if (file.length() <= MAX_UPLOAD_BYTES) {
+                progressFile.delete()
+                sendAudioToGroq(file, durationSeconds, whole = true)
+            } else {
+                failUpload(
+                    file,
+                    durationSeconds,
+                    "Groq heard no speech in any piece of this recording. The audio was kept.",
+                    autoSend = false
+                )
+            }
+            return
+        }
+        handedOver.set(true)
+        val saved = finishTranscribed(
+            file,
+            durationSeconds,
+            AudioPieces.mainModel(progress.pieces, AudioTranscriber.MODEL_TURBO),
+            parsed,
+            AudioPieces.encode(progress)
+        )
+        // Only once the note is in History. Until then a retry reuses every piece.
+        if (saved) progressFile.delete()
+    }
+
+    /** One piece to Groq and back, on this thread. Mirrors what a whole recording gets. */
+    private fun transcribePiece(piece: File, pieceSeconds: Int): PieceResult {
+        var model = try {
+            GroqUsage.chooseModel(this, pieceSeconds).model
+        } catch (e: Exception) {
+            AudioTranscriber.MODEL_TURBO
+        }
+        var switched = false
+        var networkTries = 0
+        while (true) {
+            // Every try can run to the network timeout, so every try renews the lock.
+            acquireUploadWakeLock()
+            val request = try {
+                AudioTranscriber.buildRequest(file = piece, apiKey = apiKey, jargon = jargon, model = model)
+            } catch (e: Exception) {
+                return PieceResult.Stop(
+                    "Error: could not build the request. Check the API key in Settings.",
+                    0,
+                    autoSend = false
+                )
+            }
+            try {
+                GroqUsage.recordSent(this, model)
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "usage record failed", e)
+            }
+            val response = try {
+                client.newCall(request).execute()
+            } catch (e: IOException) {
+                // One automatic retry, as for a whole recording.
+                if (networkTries++ == 0) {
+                    try {
+                        Thread.sleep(RETRY_DELAY_MILLIS)
+                    } catch (interrupted: InterruptedException) {
+                        return PieceResult.Stop("Error: ${e.message}", 0, autoSend = true)
+                    }
+                    continue
+                }
+                return PieceResult.Stop("Error: ${e.message}", 0, autoSend = true)
+            }
+            val code = response.code
+            val ok = response.isSuccessful
+            val body = try {
+                response.body?.string()
+            } catch (e: Exception) {
+                response.close()
+                return PieceResult.Stop(
+                    "Error: the connection dropped while reading Groq's answer.",
+                    0,
+                    autoSend = true
+                )
+            }
+            val rateLimited = code == 429
+            val wait = if (ok) 0L else retryAfterSeconds(response.header("retry-after"), body, code)
+            try {
+                GroqUsage.record(
+                    this,
+                    model,
+                    response.headers,
+                    success = ok,
+                    audioSeconds = pieceSeconds,
+                    refusedForSeconds = if (rateLimited) wait else 0
+                )
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "usage record failed", e)
+            }
+            response.close()
+
+            if (ok && body != null) {
+                if (TranscriptionResponse.isNoSpeech(body)) return PieceResult.Done(null, model)
+                val parsed = try {
+                    TranscriptionResponse.parse(body)
+                } catch (e: Exception) {
+                    null
+                } ?: return PieceResult.Stop("Error parsing response", 0, autoSend = false)
+                return PieceResult.Done(parsed, model)
+            }
+            if (code == 413) return PieceResult.TooLarge(body)
+            if (rateLimited && !switched) {
+                val other = GroqUsage.otherWhisper(model)
+                val otherRefused = try {
+                    GroqUsage.isRefused(this, other)
+                } catch (e: Exception) {
+                    false
+                }
+                if (!otherRefused) {
+                    android.util.Log.i(TAG, "429 from $model for a piece, trying $other")
+                    model = other
+                    switched = true
+                    continue
+                }
+            }
+            val countdown = if (rateLimited) {
+                try {
+                    GroqUsage.secondsUntilAnyWhisperFree(this)
+                } catch (e: Exception) {
+                    0L
+                }.takeIf { it > 0 } ?: wait
+            } else {
+                wait
+            }
+            return PieceResult.Stop(
+                describeApiError(code, body),
+                countdown,
+                autoSend = wait > 0,
+                // Not the key and not a limit: Groq did not like the file.
+                pieceRejected = code in 400..499 && code != 401 && code != 403 && code != 429
+            )
+        }
+    }
+
+    private fun savePieceProgress(progressFile: File, progress: AudioPieces.Progress) {
+        try {
+            val tmp = File(progressFile.parentFile, progressFile.name + ".tmp")
+            tmp.writeText(AudioPieces.encode(progress))
+            if (!tmp.renameTo(progressFile)) {
+                progressFile.writeText(AudioPieces.encode(progress))
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            // Without it a retry starts this recording again from its first piece.
+            android.util.Log.w(TAG, "could not save piece progress", e)
+        }
+    }
+
+    /** Progress kept for a recording that is gone, discarded or already transcribed. */
+    private fun dropStalePieceProgress(keep: File) {
+        try {
+            val dir = File(audioDir(this), PIECES_DIR_NAME)
+            val waiting = unsentAudioPaths(prefs()).map { File(it).name + ".json" }.toSet() + keep.name
+            dir.listFiles()?.forEach { if (it.name !in waiting) it.delete() }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    // endregion
+
+    /**
+     * Groq returned a transcript: save it to History and end or continue the run. Shared
+     * by a recording sent whole and one sent in pieces, where [parsed] is the pieces
+     * joined. True once the note is saved. False when saving failed and the recording
+     * went back in the queue.
+     */
+    private fun finishTranscribed(
+        file: File,
+        durationSeconds: Int,
+        chosen: String,
+        parsed: TranscriptionResponse.Parsed,
+        responseBody: String
+    ): Boolean {
+        // Save history here, not in the UI: the activity may already be stopped
+        // (screen off, another app) and would never receive the broadcast, which
+        // used to lose the transcription outright. MainActivity updates this same
+        // entry with polished/edited text later.
+        val entry: TranscriptionHistory.Entry?
+        try {
+            val route = routes[file.absolutePath] ?: if (isWatchAudioFile(file.absolutePath)) {
+                WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
+            } else {
+                null
+            }
+            val originForTimestamp = watchOrigins[file.absolutePath]
+            val sourceWatchNoteId = originForTimestamp?.noteId?.takeIf { it.isNotBlank() }
+                ?: extractWatchNoteId(file.absolutePath)
+            val capturedAt = originForTimestamp?.recordedAtMillis?.takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+            entry = TranscriptionHistory.add(
+                context = this@RecordingService,
+                rawText = parsed.text,
+                polishedText = null,
+                durationSeconds = durationSeconds,
+                timestampMillis = capturedAt,
+                routeLabel = route?.first,
+                routeSampleRate = route?.second,
+                avgLogprob = parsed.avgLogprob,
+                maxNoSpeechProb = parsed.maxNoSpeechProb,
+                maxCompressionRatio = parsed.maxCompressionRatio,
+                audioPath = file.absolutePath,
+                model = chosen,
+                sourceNoteId = sourceWatchNoteId
+            )
+        } catch (e: Exception) {
+            // Nothing was saved, so the recording goes back in the queue.
+            failUpload(file, durationSeconds, "Error parsing response")
+            return false
+        }
+        val text = parsed.text
+        val watchOrigin = watchOrigins.remove(file.absolutePath)
+        val effectiveWatchNoteId = watchOrigin?.noteId?.takeIf { it.isNotBlank() }
+            ?: extractWatchNoteId(file.absolutePath)
+        val isWatchNote = watchOrigin != null || isWatchAudioFile(file.absolutePath)
+        if (isWatchNote) {
+            WebhookDropClient.enqueueWatchTranscript(
+                context = this@RecordingService,
+                noteId = effectiveWatchNoteId ?: entry?.id ?: file.nameWithoutExtension,
+                text = text,
+                recordedAtMillis = entry?.timestampMillis ?: System.currentTimeMillis(),
+                durationSeconds = durationSeconds,
+                route = WearProtocol.WATCH_ROUTE_LABEL,
+                model = chosen,
+                target = watchOrigin?.target ?: WearProtocol.TARGET_NOTE,
+                taskCreatedOnWatch = false,
+                preserveExisting = true
+            )
+        }
+
+        // The note is saved. From here nothing may send this recording back to
+        // the queue: a retry would upload it again and save it a second time.
+        var newTotalUsage = -1
+        try {
+            routes.remove(file.absolutePath)
+            clearUploadFailure(file)
+            clearRecordingPending(file)
+            // Keep this recording explicitly: it is the one the note points at.
+            cleanupAudioCache(keepPath = file.absolutePath)
+            if (entry != null) {
+                storeRawResponse(entry.id, responseBody)
+                android.util.Log.i(
+                    TAG,
+                    "decode stats: avgLogprob=${parsed.avgLogprob} " +
+                        "maxNoSpeech=${parsed.maxNoSpeechProb} " +
+                        "maxCompression=${parsed.maxCompressionRatio} " +
+                        "warning=${entry.qualityWarning()}"
+                )
+            }
+            // GroqUsage was updated when the response arrived; this only tells
+            // the screen to redraw the usage line.
+            newTotalUsage = durationSeconds
+            // Ensure stow_history.json is flushed atomically before the service
+            // stops itself and Android can reclaim the idle process.
+            TranscriptionHistory.flush()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        runSuccesses++
+
+        val shouldNotifyWatch = isWatchNote && watchOrigin != null && watchOrigin.nodeId.isNotBlank()
+
+        // More waiting in the same run: move straight on. The screen hears about
+        // the last note only. Taking the next one and declaring the run over
+        // happen under one lock, so a recording that stops at this moment either
+        // joins this run or starts its own.
+        val next = synchronized(chainLock) {
+            var candidate = retryRun.poll()
+            while (candidate != null && !File(candidate.path).exists()) {
+                candidate = retryRun.poll()
+            }
+            if (candidate == null) uploadInFlight = false
+            candidate
+        }
+        if (next != null) {
+            // Mid-chain watch note: evaluate live recording state on the main thread,
+            // copy strictly before STATUS_DONE, and chain immediately to the next upload.
+            if (isWatchNote) {
+                onMain {
+                    if (text.isNotBlank() &&
+                        shouldCopyToClipboard(
+                            deferClipboard = deferClipboard,
+                            isWatchNote = true,
+                            isRecordingNow = isRecording,
+                            quietRunNow = quietRun
+                        )
+                    ) {
+                        tryCopyToClipboard(text)
+                    }
+                    if (shouldNotifyWatch && watchOrigin != null) {
+                        WearStatusSender.send(
+                            this@RecordingService,
+                            watchOrigin.nodeId,
+                            watchOrigin.noteId,
+                            WearProtocol.STATUS_DONE,
+                            WearProtocol.previewSnippet(text)
+                        )
+                    }
+                }
+            }
+            sendAudioToGroq(File(next.path), next.durationSeconds)
+            return true
+        }
+        releaseUploadWakeLock()
+
+        // The run is over, and uploadInFlight is already false. Decide clipboard
+        // ownership, pending-result state, STATUS_DONE, and UI broadcast in one
+        // main-thread pass so recording/visibility transitions cannot race them.
+        val landed = runSuccesses
+        onMain {
+            settleLiveState()
+            if (isRecording || uploadInFlight) {
+                // A newer recording, or its upload, has the screen. This note is
+                // in History. Never clobber clipboard while recording is active,
+                // but still copy a completed watch note if only another upload started.
+                landedUnseen += landed
+                if (!isRecording && isWatchNote && text.isNotBlank()) {
+                    tryCopyToClipboard(text)
+                }
+                if (entry != null) showResultReadyNotification(text, entry.id)
+                if (shouldNotifyWatch && watchOrigin != null) {
+                    WearStatusSender.send(
+                        this@RecordingService,
+                        watchOrigin.nodeId,
+                        watchOrigin.noteId,
+                        WearProtocol.STATUS_DONE,
+                        WearProtocol.previewSnippet(text)
+                    )
+                }
+            } else if (quietRun) {
+                quietRun = false
+                val batch = landed + landedUnseen
+                landedUnseen = 0
                 if (isWatchNote) {
-                    WebhookDropClient.enqueueWatchTranscript(
-                        context = this@RecordingService,
-                        noteId = effectiveWatchNoteId ?: entry?.id ?: file.nameWithoutExtension,
-                        text = text,
-                        recordedAtMillis = entry?.timestampMillis ?: System.currentTimeMillis(),
-                        durationSeconds = durationSeconds,
-                        route = WearProtocol.WATCH_ROUTE_LABEL,
-                        model = chosen,
-                        target = watchOrigin?.target ?: WearProtocol.TARGET_NOTE,
-                        taskCreatedOnWatch = false,
-                        preserveExisting = true
+                    if (text.isNotBlank() &&
+                        shouldCopyToClipboard(
+                            deferClipboard = deferClipboard,
+                            isWatchNote = true,
+                            isRecordingNow = false,
+                            quietRunNow = true
+                        )
+                    ) {
+                        tryCopyToClipboard(text)
+                    }
+                    if (shouldNotifyWatch && watchOrigin != null) {
+                        WearStatusSender.send(
+                            this@RecordingService,
+                            watchOrigin.nodeId,
+                            watchOrigin.noteId,
+                            WearProtocol.STATUS_DONE,
+                            WearProtocol.previewSnippet(text)
+                        )
+                    }
+                }
+                sendQuietDone(failed = false, count = batch)
+                // Away from the screen, the note is the only sign it was sent.
+                // Tapping it opens Stow as it was, with the note in History.
+                if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                    showResultReadyNotification(text, entry.id)
+                }
+            } else {
+                val batch = landed + landedUnseen
+                landedUnseen = 0
+                val uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
+                val copied = if (text.isNotBlank() &&
+                    shouldCopyToClipboard(
+                        deferClipboard = deferClipboard,
+                        isWatchNote = isWatchNote,
+                        isRecordingNow = false,
+                        quietRunNow = false
+                    )
+                ) {
+                    tryCopyToClipboard(text)
+                } else {
+                    false
+                }
+
+                if (entry != null) {
+                    // Only trust service copy to suppress consumePendingResult() when
+                    // Stow was visible; background setPrimaryClip may be silently ignored
+                    // on stricter Android builds, so foreground open refreshes clipboard.
+                    prefs().edit()
+                        .putString(PREF_PENDING_RESULT_ID, entry.id)
+                        .putBoolean(PREF_PENDING_RESULT_RAW_ONLY, isWatchNote)
+                        .putBoolean(PREF_PENDING_RESULT_COPIED, copied && uiVisible)
+                        .apply()
+                }
+
+                if (shouldNotifyWatch && watchOrigin != null) {
+                    WearStatusSender.send(
+                        this@RecordingService,
+                        watchOrigin.nodeId,
+                        watchOrigin.noteId,
+                        WearProtocol.STATUS_DONE,
+                        WearProtocol.previewSnippet(text)
                     )
                 }
 
-                // The note is saved. From here nothing may send this recording back to
-                // the queue: a retry would upload it again and save it a second time.
-                var newTotalUsage = -1
-                try {
-                    routes.remove(file.absolutePath)
-                    clearUploadFailure(file)
-                    clearRecordingPending(file)
-                    // Keep this recording explicitly: it is the one the note points at.
-                    cleanupAudioCache(keepPath = file.absolutePath)
-                    if (entry != null) {
-                        storeRawResponse(entry.id, responseBody)
-                        android.util.Log.i(
-                            TAG,
-                            "decode stats: avgLogprob=${parsed.avgLogprob} " +
-                                "maxNoSpeech=${parsed.maxNoSpeechProb} " +
-                                "maxCompression=${parsed.maxCompressionRatio} " +
-                                "warning=${entry.qualityWarning()}"
-                        )
-                    }
-                    // GroqUsage was updated when the response arrived; this only tells
-                    // the screen to redraw the usage line.
-                    newTotalUsage = durationSeconds
-                    // Ensure stow_history.json is flushed atomically before the service
-                    // stops itself and Android can reclaim the idle process.
-                    TranscriptionHistory.flush()
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-                runSuccesses++
+                broadcastState(
+                    STATE_SUCCESS,
+                    text,
+                    newTotalUsage,
+                    durationSeconds,
+                    entry?.id,
+                    batchCount = batch,
+                    skipAutoPolish = isWatchNote,
+                    alreadyCopied = copied
+                )
 
-                val shouldNotifyWatch = isWatchNote && watchOrigin != null && watchOrigin.nodeId.isNotBlank()
-
-                // More waiting in the same run: move straight on. The screen hears about
-                // the last note only. Taking the next one and declaring the run over
-                // happen under one lock, so a recording that stops at this moment either
-                // joins this run or starts its own.
-                val next = synchronized(chainLock) {
-                    var candidate = retryRun.poll()
-                    while (candidate != null && !File(candidate.path).exists()) {
-                        candidate = retryRun.poll()
-                    }
-                    if (candidate == null) uploadInFlight = false
-                    candidate
-                }
-                if (next != null) {
-                    // Mid-chain watch note: evaluate live recording state on the main thread,
-                    // copy strictly before STATUS_DONE, and chain immediately to the next upload.
-                    if (isWatchNote) {
-                        onMain {
-                            if (text.isNotBlank() &&
-                                shouldCopyToClipboard(
-                                    deferClipboard = deferClipboard,
-                                    isWatchNote = true,
-                                    isRecordingNow = isRecording,
-                                    quietRunNow = quietRun
-                                )
-                            ) {
-                                tryCopyToClipboard(text)
-                            }
-                            if (shouldNotifyWatch && watchOrigin != null) {
-                                WearStatusSender.send(
-                                    this@RecordingService,
-                                    watchOrigin.nodeId,
-                                    watchOrigin.noteId,
-                                    WearProtocol.STATUS_DONE,
-                                    WearProtocol.previewSnippet(text)
-                                )
-                            }
-                        }
-                    }
-                    sendAudioToGroq(File(next.path), next.durationSeconds)
-                    return
-                }
-                releaseUploadWakeLock()
-
-                // The run is over, and uploadInFlight is already false. Decide clipboard
-                // ownership, pending-result state, STATUS_DONE, and UI broadcast in one
-                // main-thread pass so recording/visibility transitions cannot race them.
-                val landed = runSuccesses
-                onMain {
-                    settleLiveState()
-                    if (isRecording || uploadInFlight) {
-                        // A newer recording, or its upload, has the screen. This note is
-                        // in History. Never clobber clipboard while recording is active,
-                        // but still copy a completed watch note if only another upload started.
-                        landedUnseen += landed
-                        if (!isRecording && isWatchNote && text.isNotBlank()) {
-                            tryCopyToClipboard(text)
-                        }
-                        if (entry != null) showResultReadyNotification(text, entry.id)
-                        if (shouldNotifyWatch && watchOrigin != null) {
-                            WearStatusSender.send(
-                                this@RecordingService,
-                                watchOrigin.nodeId,
-                                watchOrigin.noteId,
-                                WearProtocol.STATUS_DONE,
-                                WearProtocol.previewSnippet(text)
-                            )
-                        }
-                    } else if (quietRun) {
-                        quietRun = false
-                        val batch = landed + landedUnseen
-                        landedUnseen = 0
-                        if (isWatchNote) {
-                            if (text.isNotBlank() &&
-                                shouldCopyToClipboard(
-                                    deferClipboard = deferClipboard,
-                                    isWatchNote = true,
-                                    isRecordingNow = false,
-                                    quietRunNow = true
-                                )
-                            ) {
-                                tryCopyToClipboard(text)
-                            }
-                            if (shouldNotifyWatch && watchOrigin != null) {
-                                WearStatusSender.send(
-                                    this@RecordingService,
-                                    watchOrigin.nodeId,
-                                    watchOrigin.noteId,
-                                    WearProtocol.STATUS_DONE,
-                                    WearProtocol.previewSnippet(text)
-                                )
-                            }
-                        }
-                        sendQuietDone(failed = false, count = batch)
-                        // Away from the screen, the note is the only sign it was sent.
-                        // Tapping it opens Stow as it was, with the note in History.
-                        if (entry != null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
-                            showResultReadyNotification(text, entry.id)
-                        }
-                    } else {
-                        val batch = landed + landedUnseen
-                        landedUnseen = 0
-                        val uiVisible = prefs().getBoolean(PREF_UI_VISIBLE, false)
-                        val copied = if (text.isNotBlank() &&
-                            shouldCopyToClipboard(
-                                deferClipboard = deferClipboard,
-                                isWatchNote = isWatchNote,
-                                isRecordingNow = false,
-                                quietRunNow = false
-                            )
-                        ) {
-                            tryCopyToClipboard(text)
-                        } else {
-                            false
-                        }
-
-                        if (entry != null) {
-                            // Only trust service copy to suppress consumePendingResult() when
-                            // Stow was visible; background setPrimaryClip may be silently ignored
-                            // on stricter Android builds, so foreground open refreshes clipboard.
-                            prefs().edit()
-                                .putString(PREF_PENDING_RESULT_ID, entry.id)
-                                .putBoolean(PREF_PENDING_RESULT_RAW_ONLY, isWatchNote)
-                                .putBoolean(PREF_PENDING_RESULT_COPIED, copied && uiVisible)
-                                .apply()
-                        }
-
-                        if (shouldNotifyWatch && watchOrigin != null) {
-                            WearStatusSender.send(
-                                this@RecordingService,
-                                watchOrigin.nodeId,
-                                watchOrigin.noteId,
-                                WearProtocol.STATUS_DONE,
-                                WearProtocol.previewSnippet(text)
-                            )
-                        }
-
-                        broadcastState(
-                            STATE_SUCCESS,
-                            text,
-                            newTotalUsage,
-                            durationSeconds,
-                            entry?.id,
-                            batchCount = batch,
-                            skipAutoPolish = isWatchNote,
-                            alreadyCopied = copied
-                        )
-
-                        // Keep the notification with one-tap Copy as a fallback whenever
-                        // the UI is not visible.
-                        if (entry != null && !uiVisible) {
-                            showResultReadyNotification(text, entry.id)
-                        }
-                    }
-                    stopIfIdle()
+                // Keep the notification with one-tap Copy as a fallback whenever
+                // the UI is not visible.
+                if (entry != null && !uiVisible) {
+                    showResultReadyNotification(text, entry.id)
                 }
             }
-        })
+            stopIfIdle()
+        }
+        return true
     }
 
     /** The end of a quiet run, for the screen to toast about and redraw Retry and usage. */
@@ -1871,6 +2426,32 @@ class RecordingService : Service() {
 
     /** Tappable hand-off when the transcription finished with no UI on screen. */
     /** Tapping it opens Stow, where the Retry button and the reason are waiting. */
+    /** A recording made away from the screen came back with no words in it. */
+    private fun showNoSpeechNotification() {
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            FAILED_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+            .setContentTitle(NO_SPEECH_SHORT)
+            .setContentText("Nothing was saved from the last recording.")
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentIntent(pendingIntent)
+            .setLocalOnly(true)
+            .setAutoCancel(true)
+            .build()
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(FAILED_NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            // Notification permission refused: the screen says so on return.
+        }
+    }
+
     private fun showUploadFailedNotification(message: String) {
         val pendingIntent = PendingIntent.getActivity(
             this,

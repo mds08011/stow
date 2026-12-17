@@ -86,8 +86,51 @@ object WearProtocol {
         val maxNoSpeechProb: Double? = null,
         val maxCompressionRatio: Double? = null,
         val target: String = TARGET_NOTE,
-        val taskCreatedOnWatch: Boolean = false
+        val taskCreatedOnWatch: Boolean = false,
+        /**
+         * Groq requests the watch sent on its own, by model, that Phone Stow has not been
+         * told about yet: the ones behind this note, plus any earlier ones that produced
+         * no note. Phone Stow adds them to its usage count.
+         */
+        val groqRequests: Map<String, Int> = emptyMap()
     )
+
+    /** `{"whisper-large-v3-turbo": 2}`. Models with no requests are left out. */
+    fun requestsToJson(requests: Map<String, Int>): JSONObject {
+        val obj = JSONObject()
+        requests.forEach { (model, count) ->
+            val name = model.trim()
+            if (name.isNotEmpty() && count > 0) obj.put(name, count)
+        }
+        return obj
+    }
+
+    fun requestsFromJson(obj: JSONObject?): Map<String, Int> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, Int>()
+        obj.keys().forEach { key ->
+            val count = obj.optInt(key, 0)
+            val name = key.trim()
+            if (name.isNotEmpty() && count > 0) out[name] = count
+        }
+        return out
+    }
+
+    fun requestsFromJson(json: String?): Map<String, Int> {
+        if (json.isNullOrBlank()) return emptyMap()
+        return try {
+            requestsFromJson(JSONObject(json))
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    /** Both counts added together, model by model. */
+    fun addRequests(a: Map<String, Int>, b: Map<String, Int>): Map<String, Int> {
+        val out = LinkedHashMap<String, Int>(a)
+        b.forEach { (model, count) -> if (count > 0) out[model] = (out[model] ?: 0) + count }
+        return out
+    }
 
     fun sanitizeTarget(raw: String?): String =
         if (raw?.trim()?.lowercase() == TARGET_TASK) TARGET_TASK else TARGET_NOTE
@@ -212,6 +255,9 @@ object WearProtocol {
         transcript.avgLogprob?.let { json.put("avgLogprob", it) }
         transcript.maxNoSpeechProb?.let { json.put("maxNoSpeechProb", it) }
         transcript.maxCompressionRatio?.let { json.put("maxCompressionRatio", it) }
+        if (transcript.groqRequests.isNotEmpty()) {
+            json.put("groqRequests", requestsToJson(transcript.groqRequests))
+        }
         return json.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
@@ -232,7 +278,8 @@ object WearProtocol {
                 maxNoSpeechProb = optFiniteDouble(json, "maxNoSpeechProb"),
                 maxCompressionRatio = optFiniteDouble(json, "maxCompressionRatio"),
                 target = sanitizeTarget(stringOrEmpty(json, "target")),
-                taskCreatedOnWatch = json.optBoolean("taskCreatedOnWatch", false)
+                taskCreatedOnWatch = json.optBoolean("taskCreatedOnWatch", false),
+                groqRequests = requestsFromJson(json.optJSONObject("groqRequests"))
             )
         } catch (_: Exception) {
             null

@@ -24,6 +24,24 @@ object TranscriptionResponse {
     )
 
     /**
+     * True when [body] is a well-formed answer whose transcript is empty or only spaces:
+     * Groq listened and heard no speech. A body that does not parse, or carries no `text`
+     * at all, is a broken answer and not this. Sending the same audio again gets the same
+     * answer and costs another request, so the caller finishes the recording here.
+     */
+    fun isNoSpeech(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val json = try {
+            JSONObject(body)
+        } catch (e: Exception) {
+            return false
+        }
+        if (!json.has("text") || json.isNull("text")) return false
+        val text = json.opt("text") as? String ?: return false
+        return text.isBlank()
+    }
+
+    /**
      * Returns null only when there is no usable transcript. Missing or malformed statistics
      * degrade to null metrics rather than losing the transcription — a diagnostic must never
      * cost the user their note.

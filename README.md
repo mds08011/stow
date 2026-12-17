@@ -37,7 +37,7 @@ Unlike heavy offline apps that drain battery and overheat your phone by running 
 * **Your Own API Key:** Keys are never hardcoded. You manage your key inside the app, stored in app-private `SharedPreferences` on your device. It is not encrypted at rest, and it never leaves the phone except in calls to Groq.
 * **Dynamic Version Display:** Always know exactly which build you are running with a clean, dynamically generated version label (shows **v2.9.0** for this release).
 * **Editable Jargon Dictionary:** Save custom vocabulary to ensure highly accurate transcriptions for industry-specific terms. Accessed via its own dedicated button on the main screen.
-* **Full Local History:** Structured on-device history for each note (timestamp, duration when available, the Whisper model that transcribed it, raw text, and polished text when polished). Browse a words-first list grouped by day (`Today`, `Yesterday`, date), **search by keyword** (off the UI thread with rotation state preserved), filter **All / Watch**, copy any row in one tap, or enter **Select** mode for chronological multi-note copy. Open any row to copy, share, re-polish, edit/save, delete, or export a single note, or export the entire history via the system share sheet. Storage is local only (JSON under app Documents; legacy plain-text logs are migrated automatically).
+* **Full Local History:** Structured on-device history for each note (timestamp, duration when available, the Whisper model that transcribed it, raw text, and polished text when polished). Browse a words-first list grouped by day (`Today`, `Yesterday`, date), **search by keyword** (off the UI thread with rotation state preserved), filter **All / Watch**, copy any row in one tap, or enter **Select** mode for chronological multi-note copy. Open any row to copy, share, re-polish, edit/save, delete, or export a single note. **Export or import** shares the entire history as text through the system share sheet, saves a backup file, or imports one. Storage is local only (JSON under app Documents; legacy plain-text logs are migrated automatically).
 * **Material Design Icon:** Minimal adaptive vector launcher icon, correctly centred inside the circular mask, with a monochrome layer for Android 13+ themed icons.
 
 ## Screenshots
@@ -71,7 +71,7 @@ _Captures pending — see [screenshots/README.md](screenshots/README.md) for the
 ### Download the APK (recommended for most users)
 
 1. Open the [Stow Releases](https://github.com/mds08011/stow/releases) page on GitHub.
-2. Download the latest phone `.apk` asset (`stow-app-v2.9.0.apk`). If you also use a Wear OS watch, download `stow-wear-v2.9.0.apk` (and optionally the `Stow Field` watch face `stow-watchface-v2.9.0.apk`) and sideload them to the watch over ADB (`adb install -r stow-wear-v2.9.0.apk` and `adb install -r stow-watchface-v2.9.0.apk`).
+2. Download the latest phone `.apk` asset (`stow-app-v2.9.0.apk`). If you also use a Wear OS watch, download `stow-wear-v2.9.0.apk` (and optionally the `Stow Field` watch face `stow-watchface-v2.9.0.apk`) and sideload them to the watch over ADB (`adb install -r stow-wear-v2.9.0.apk` and `adb install -r stow-watchface-v2.9.0.apk`). Only `stow-app-…apk` goes on the phone. The watch app has the same app ID as the phone app, so Android would install it over the phone app if asked to. From 2.9.0 the in-app updater refuses a watch APK.
 3. On your Android device, open the downloaded file (from Chrome Downloads, Files, or your email client).
 4. If prompted, allow installation from that source:
    * **Android 8+:** Tap **Settings** when asked to allow installs from this app, enable **Allow from this source**, then return and install.
@@ -164,7 +164,9 @@ Releasing requires four repository secrets holding the signing keystore. This is
 
 ## Upgrading & data safety
 
-History lives in app-specific storage on your device. It is **not** backed up to any server, and **uninstalling Stow deletes it**. Before any upgrade that requires an uninstall, open **History → Export all** and save the export via the share sheet.
+History lives in app-specific storage on your device. It is **not** backed up to any server, and **uninstalling Stow deletes it**. Before any upgrade that requires an uninstall, open **History → Export or import → Save a backup file** and save it outside Stow, in Downloads or Drive. After the reinstall, **Import a backup file** puts the notes back. Import only adds notes that are not there already, so importing the same file twice is safe. The backup carries the notes, the Jargon Dictionary and custom presets. It carries no API key.
+
+Stow also keeps the history file from before its last change as `stow_history.json.bak`. If the history file cannot be read, Stow keeps it as `stow_history.unreadable-<date>.json`, falls back to that previous copy, and says so the next time it is opened. It never writes over a file it could not read.
 
 From v2.5 onward every release is signed with the same key, so updates install in place and history survives. Upgrading *from* a pre-v2.5 build is the one exception and needs a single uninstall/reinstall — export first.
 
@@ -176,7 +178,7 @@ Stow requires a few permissions to function smoothly and securely:
 * **INTERNET:** Required to securely transmit your audio to the Groq API for transcription (and optionally to polish text via chat completions).
 * **POST_NOTIFICATIONS & FOREGROUND_SERVICE:** Android requires these to allow the app to continue recording in the background. This ensures your dictation isn't interrupted even if you minimize Stow, turn off your screen, or use other apps like Google Maps. The persistent notification lets you know Stow is actively recording and gives you a quick way to stop it, and a second notification tells you when a transcription finished while you were in another app.
 
-History and notes stay on your device, in app-specific storage (`Android/data/io.github.mds08011.stow/files/Documents`). Other apps cannot read it, but it is **not** backed up anywhere and **clearing app data or uninstalling deletes it** — use **History → Export all** to keep a copy. Stow does not upload history to any server beyond the transcription and polish API calls you initiate.
+History and notes stay on your device, in app-specific storage (`Android/data/io.github.mds08011.stow/files/Documents`). Other apps cannot read it, but it is **not** backed up anywhere and **clearing app data or uninstalling deletes it** — use **History → Export or import → Save a backup file** to keep a copy. Stow does not upload history to any server beyond the transcription and polish API calls you initiate.
 
 ## Troubleshooting
 
@@ -202,9 +204,12 @@ Aggressive battery savers can kill background work. While recording, keep Stow's
 * **Your audio is not lost.** When an upload fails the recording stays on the device and a **Retry last upload** button appears on the main screen. Stow also retries once by itself before giving up, and with Stow open it sends the note by itself when signal comes back. Otherwise reconnect and tap Retry.
 * "No active internet connection" means Wi‑Fi or mobile data is unavailable—reconnect and use **Retry last upload**.
 * Corporate or captive portals that block `api.groq.com` will prevent transcription and polish.
-* "Recording too large to upload" means the clip exceeded Groq's ~25 MB limit (over two hours at Stow's bitrate). The audio is kept, but it needs splitting before it can be sent.
+* A recording over 20 minutes or 20 MB goes to Groq in pieces of 10 minutes or less, cut at a pause where there is one, and comes back as one note. Groq's Free tier allows each model 30 minutes of audio an hour, so a long recording can stop part way at a rate limit. The pieces already done are kept, and **Retry** carries on from the next one. The recording stays in the queue until the whole note is saved.
+* A stretch Groq heard nothing in is marked in the note, as `[No speech heard from 10:00 to 20:05]`. The recording is kept with the note, so the stretch can be played or shared from History.
+* "Groq refused this recording as too large" is Groq's answer, with Groq's own sentence under it. Stow tries such a recording again in pieces of half its length or less before it gives up. The audio is kept.
+* Long-press **Retry** to share a waiting recording's audio to another app, or to discard the waiting uploads. Sharing leaves the recording in the queue. It works while Retry is counting down.
 * Every failed upload waits in a queue, and **Retry** sends them all, oldest first. Each note lands in History as it is transcribed, and the last one opens on the result screen. If one fails, the run stops there and the rest stay queued.
-* To drop recordings that are waiting, such as one too large to send, press and hold the **Retry** button and confirm. Nothing else deletes them.
+* To drop recordings that are waiting, press and hold the **Retry** button, choose **Discard waiting uploads** and confirm. Nothing else deletes them.
 * You can start the next recording while the last one is still uploading. It joins the queue behind it and is sent in the same run.
 * Recordings that have not been transcribed are stored in the app's private storage, which Android does not clear when the phone runs low on space. **Clear saved audio** in Settings leaves them alone.
 * A long note can take a few minutes to upload and transcribe. Stow waits up to five minutes for Groq's answer.
@@ -246,11 +251,13 @@ The usual cause is microphone distance.
 
 ### History search, export, or re-polish
 * History is local only. Clearing app data removes notes.
-* **Export all** and **Export note** use the Android share sheet (save to Files, email, messaging, etc.).
+* **Export or import → Share all notes as text** and **Export note** use the Android share sheet (save to Files, email, messaging, etc.).
+* **Save a backup file** and **Import a backup file** use Android's file picker. The backup is a JSON file that Import reads back. Use it to move History to another install.
+* "No speech heard. Nothing was saved." means Groq transcribed the recording and found no words in it. The recording is not sent again. On the watch, a blank recording longer than 10 seconds is kept and tried once more on the phone.
 * **Re-polish** uses the same light polish prompt as the main **Polish** button and needs network access.
 * Older installs that only had a plain-text log are migrated into structured history on first open of the new history UI.
 
 ### App will not install (sideload)
 * Enable install from unknown sources for the app you used to open the APK.
 * Download the full APK again if the file was truncated.
-* **Upgrading from a pre-v2.5 build needs a manual uninstall.** Releases before v2.5 were each signed with a throwaway key, and the app's package ID changed from `com.example.stow` to `io.github.mds08011.stow` — so Android sees v2.5 as a different app rather than an update, and may leave both installed. Open **History → Export all** and save the export, then uninstall the old Stow, install the new APK, and re-enter your API key and jargon terms. One-time only: v2.5 and later install over each other normally. See [docs/release-signing.md](docs/release-signing.md).
+* **Upgrading from a pre-v2.5 build needs a manual uninstall.** Releases before v2.5 were each signed with a throwaway key, and the app's package ID changed from `com.example.stow` to `io.github.mds08011.stow` — so Android sees v2.5 as a different app rather than an update, and may leave both installed. Open **History → Export all** and save the export (those builds have no backup file), then uninstall the old Stow, install the new APK, and re-enter your API key and jargon terms. One-time only: v2.5 and later install over each other normally. See [docs/release-signing.md](docs/release-signing.md).

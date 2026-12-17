@@ -1,8 +1,10 @@
 package io.github.mds08011.stow
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -104,4 +106,31 @@ class TranscriptionResponseTest {
 
         assertEquals("repetitive output", entry.qualityWarning())
     }
+
+    // region No speech
+
+    @Test
+    fun `an empty or blank transcript is no speech`() {
+        assertTrue(TranscriptionResponse.isNoSpeech("""{"text":""}"""))
+        assertTrue(TranscriptionResponse.isNoSpeech("""{"text":"  \n ","segments":[]}"""))
+    }
+
+    @Test
+    fun `a transcript with words is not no speech`() {
+        assertFalse(TranscriptionResponse.isNoSpeech("""{"text":"Pour the slab Tuesday."}"""))
+    }
+
+    @Test
+    fun `a broken answer is not no speech, so the recording is kept`() {
+        // Each of these must stay a failure that keeps the audio for a retry.
+        assertFalse(TranscriptionResponse.isNoSpeech(null))
+        assertFalse(TranscriptionResponse.isNoSpeech(""))
+        assertFalse(TranscriptionResponse.isNoSpeech("<html>502 Bad Gateway</html>"))
+        assertFalse(TranscriptionResponse.isNoSpeech("""{"error":{"message":"overloaded"}}"""))
+        assertFalse(TranscriptionResponse.isNoSpeech("""{"text":null}"""))
+        assertFalse(TranscriptionResponse.isNoSpeech("""{"text":42}"""))
+        assertFalse(TranscriptionResponse.isNoSpeech("""{"text":"""))
+    }
+
+    // endregion
 }

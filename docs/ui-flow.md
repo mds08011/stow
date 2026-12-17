@@ -64,7 +64,7 @@ A service-side clipboard write is *not* a substitute — Android 10+ blocks clip
 | Condition | Behaviour |
 |---|---|
 | No network at upload time | `STATE_ERROR`, audio kept, Retry offered |
-| Upload > 24 MB | `STATE_ERROR` naming the size; audio kept but needs splitting |
+| Recording over 20 minutes or 20 MB | Sent in pieces and joined into one note. If a piece stops at a rate limit, `STATE_ERROR` says how many pieces are kept; Retry carries on |
 | API error (401, 429, 5xx) | `STATE_ERROR` with the code; audio kept for a manual retry. A 429 first sends the same recording to the other Whisper model once (`GroqUsage.otherWhisper`), unless Groq refused that one too and its wait has not passed |
 | Polish fails (auto) | Result screen opens with **raw** text, copied, plus a toast |
 | Polish fails (manual) | Status line clears, text untouched, error toast |

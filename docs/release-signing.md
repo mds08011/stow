@@ -50,9 +50,11 @@ Delete the `.b64` file afterwards; it is as sensitive as the keystore itself.
 
 ## Step 4 — Release as usual
 
-First bump `versionName` and `versionCode` together in both `app/build.gradle.kts` and `wear/build.gradle.kts` and commit. Then Actions → **Build and Release APK** → *Run workflow*. There is no version box: the tag is `v<versionName>`, and the run stops before building if the two modules disagree or that tag already exists. The run summary shows the tag and the last one.
+First bump `versionName` and `versionCode` together in `app/build.gradle.kts`, `wear/build.gradle.kts` and `watchface/build.gradle.kts` and commit. Then Actions → **Build and Release APK** → *Run workflow*. There is no version box: the tag is `v<versionName>`, and the run stops before building if the three modules disagree or that tag already exists. The run summary shows the tag and the last one.
 
-The workflow decodes the keystore into the runner's temp directory, builds `assembleRelease` for both `:app` and `:wear`, runs `apksigner verify --print-certs` on both APKs so a mis-signed APK fails the build rather than reaching users, publishes both APKs to the Release, and deletes the keystore from the runner. If `STOW_KEYSTORE_BASE64` is missing the workflow fails immediately with a pointer back here, rather than silently shipping an unsignable build.
+The workflow decodes the keystore into the runner's temp directory, builds `assembleRelease` for `:app`, `:wear` and `:watchface`, runs `apksigner verify --print-certs` on all three APKs and compares each against the pinned certificate fingerprint so a mis-signed APK fails the build rather than reaching users, publishes the three APKs to the Release, and deletes the keystore from the runner.
+
+The Release is created with the phone APK alone, and the two watch APKs are added in a second step. That order is deliberate. Stow 2.8.9 and earlier install the first `.apk` they find in a release, and the watch app shares the phone app's ID and signing key, so Android would install it over the phone app. GitHub lists a release's assets by name, and `stow-app` sorts before `stow-watchface` and `stow-wear`, so the phone APK is first. Creating the release with it alone covers the moment before the other two arrive. Keep the phone APK first by name if an asset is ever renamed, and check after a release with `gh api repos/mds08011/stow/releases/latest --jq '.assets[0].name'`. If the second step fails, a rerun stops at "tag already exists": add the two watch APKs by hand with `gh release upload`. From 2.9.0 the updater also picks the phone APK by name and refuses to install a downloaded APK that declares the watch feature. If `STOW_KEYSTORE_BASE64` is missing the workflow fails immediately with a pointer back here, rather than silently shipping an unsignable build.
 
 ## The signing identity
 
@@ -71,7 +73,7 @@ Any device running a build released **before** this change is signed with a thro
 
 For that upgrade only:
 
-1. In Stow, open **History → Export all** and save the export somewhere off-device.
+1. In Stow, open **History → Export or import → Save a backup file** and save it somewhere off-device. On a build before 2.9.0, use **History → Export all**.
 2. Uninstall Stow.
 3. Install the new release APK.
 

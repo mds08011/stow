@@ -275,4 +275,128 @@ class GroqUsageTest {
     fun nothingSentSaysSo() {
         assertEquals("Groq: nothing used today", compact(state(), t0).first)
     }
+
+    // ---- requests sent, not only requests answered -------------------------------------
+
+    @Test
+    fun aRequestThatNeverHearsBackIsStillCounted() {
+        val s = state()
+        // Sent, timed out after the upload, sent again by the automatic retry, answered.
+        GroqUsage.noteSent(s, turbo, t0)
+        GroqUsage.noteSent(s, turbo, t0 + min)
+        call(s, turbo, t0 + 2 * min, audio = 30)
+
+        val m = s.getValue(turbo)
+        assertEquals(2, m.sent.size)
+        assertEquals(1, m.calls.size)
+        assertEquals(1, m.open.size)
+        val detail = GroqUsage.detail(s, t0 + 3 * min, clock)
+        assertTrue(detail, detail.contains("Stow sent 2 in 24 h: 1 ok, 1 no answer"))
+    }
+
+    @Test
+    fun aRefusalIsSentAndAnsweredButNotCharged() {
+        val s = state()
+        GroqUsage.noteSent(s, turbo, t0)
+        refuse(s, turbo, t0 + 1000, forMs = 5 * min)
+        GroqUsage.noteSent(s, large, t0 + 2000)
+        call(s, large, t0 + 3000, audio = 30)
+
+        assertEquals(0, s.getValue(turbo).open.size)
+        val detail = GroqUsage.detail(s, t0 + min, clock)
+        assertTrue(detail, detail.contains("Stow sent 1 in 24 h: 0 ok, 1 refused or failed"))
+        // The clean model's row would only repeat "1 of 100", so it is left out.
+        assertTrue(detail, !detail.contains("Stow sent 1 in 24 h\n"))
+    }
+
+    @Test
+    fun groqsCountAndStowsCountAreShownSideBySide() {
+        val s = state()
+        repeat(3) { i ->
+            GroqUsage.noteSent(s, turbo, t0 + i * min)
+            call(s, turbo, t0 + i * min + 1000, audio = 20, limit = "100", remaining = "${40 - i}", reset = "6h")
+        }
+
+        val detail = GroqUsage.detail(s, t0 + 5 * min, clock)
+
+        // Groq says 62 used by every app on the key; this phone sent 3 of them.
+        assertTrue(detail, detail.contains("Requests: 62 of 100 today, all apps (Groq)\n  Stow sent 3 in 24 h"))
+    }
+
+    @Test
+    fun anAnswerWithNoRecordedSendStillCountsAsSent() {
+        val s = state()
+        call(s, chat, t0)
+        assertEquals(1, s.getValue(chat).sent.size)
+        assertEquals(0, s.getValue(chat).open.size)
+    }
+
+    @Test
+    fun theWatchsOwnRequestsAreAddedWhenItsNoteSyncs() {
+        val s = state()
+        // Two tries on turbo, a 429, then large took it. Plus one blank note from earlier.
+        GroqUsage.noteWatch(
+            s,
+            okModel = large,
+            requests = mapOf(turbo to 3, large to 1),
+            audioSeconds = 40,
+            at = t0,
+            now = t0 + min
+        )
+
+        assertEquals(3, s.getValue(turbo).sent.size)
+        assertEquals(0, s.getValue(turbo).calls.size)
+        assertEquals(1, s.getValue(large).calls.size)
+        assertEquals(listOf(t0 to 40), s.getValue(large).audio)
+        val detail = GroqUsage.detail(s, t0 + 2 * min, clock)
+        assertTrue(detail, detail.contains("Stow sent 3 in 24 h: 0 ok, 3 refused or failed, 3 from the watch"))
+        assertTrue(detail, detail.contains("Stow sent 1 in 24 h: 1 from the watch"))
+        assertTrue(detail, detail.contains("Audio: 1 of 30 min this hour"))
+    }
+
+    @Test
+    fun aWatchNoteWithNoReportStillCountsOneRequest() {
+        val s = state()
+        // A watch on the build before this one sends no count at all.
+        GroqUsage.noteWatch(s, okModel = turbo, requests = emptyMap(), audioSeconds = 5, at = t0, now = t0)
+
+        assertEquals(1, s.getValue(turbo).sent.size)
+        assertEquals(1, s.getValue(turbo).calls.size)
+        assertEquals(listOf(t0 to GroqUsage.MIN_BILLED_AUDIO_SECONDS), s.getValue(turbo).audio)
+    }
+
+    @Test
+    fun aWatchTimeInTheFutureOrMissingIsCountedAsNow() {
+        val s = state()
+        GroqUsage.noteWatch(s, turbo, mapOf(turbo to 1), 10, at = 0L, now = t0)
+        GroqUsage.noteWatch(s, turbo, mapOf(turbo to 1), 10, at = t0 + hour, now = t0)
+
+        assertEquals(listOf(t0, t0), s.getValue(turbo).sent)
+    }
+
+    @Test
+    fun sentAndWatchCountsAgeOutAndSurviveStorage() {
+        val s = state()
+        GroqUsage.noteSent(s, turbo, t0)
+        GroqUsage.noteWatch(s, turbo, mapOf(turbo to 2), 10, at = t0, now = t0)
+
+        val back = GroqUsage.decode(GroqUsage.encode(s))
+        assertEquals(3, back.getValue(turbo).sent.size)
+        assertEquals(1, back.getValue(turbo).open.size)
+        assertEquals(2, back.getValue(turbo).watch.size)
+
+        GroqUsage.prune(back, t0 + 24 * hour)
+        assertEquals(0, back.getValue(turbo).sent.size)
+        assertEquals(0, back.getValue(turbo).open.size)
+        assertEquals(0, back.getValue(turbo).watch.size)
+    }
+
+    @Test
+    fun stateSavedBeforeSendsWereCountedReadsItsSuccessesAsSent() {
+        val old = """{"$turbo":{"calls":[$t0,${t0 + min}],"audio":[[$t0,30]]}}"""
+        val s = GroqUsage.decode(old)
+
+        assertEquals(2, s.getValue(turbo).sent.size)
+        assertEquals(0, s.getValue(turbo).open.size)
+    }
 }

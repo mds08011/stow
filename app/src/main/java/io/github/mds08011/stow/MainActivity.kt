@@ -35,6 +35,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -50,6 +51,30 @@ class MainActivity : AppCompatActivity() {
         GroqUsage.record(applicationContext, model, response.headers, success = response.isSuccessful)
         runOnUiThread { if (!isFinishing && !isDestroyed) refreshUsage() }
     })
+
+    /**
+     * Counts a polish request as it goes out. Done here and not inside the polisher,
+     * whose request code is shared with the other Stow apps and checked against them.
+     * The polisher sends nothing when the model is blank, so neither does this count.
+     */
+    private fun countPolishRequest(model: String) {
+        if (model.isBlank()) return
+        try {
+            GroqUsage.recordSent(applicationContext, model)
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "usage record failed", e)
+        }
+    }
+
+    // Registered here, before the activity starts, as the result API requires.
+    private val saveBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) writeBackupTo(uri)
+        }
+    private val openBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importBackupFrom(uri)
+        }
 
     private lateinit var btnRecord: Button
     private lateinit var etTranscription: EditText
@@ -256,7 +281,9 @@ class MainActivity : AppCompatActivity() {
                             "Waiting notes not sent yet. ${text.orEmpty()}"
                         } else {
                             when (val n = intent.getIntExtra(RecordingService.EXTRA_BATCH_COUNT, 0)) {
-                                0 -> null
+                                // Nothing landed, but the run may still have something
+                                // to say, such as a waiting note with no speech in it.
+                                0 -> text?.takeIf { it.isNotBlank() }
                                 1 -> "Signal is back: 1 waiting note was transcribed. It's in History."
                                 else -> "Signal is back: $n waiting notes were transcribed. They're in History."
                             }
@@ -386,10 +413,10 @@ class MainActivity : AppCompatActivity() {
             dispatchRetryUpload()
         }
 
-        // The only way to drop a recording that can never be sent, such as one over
-        // Groq's size limit. Clear saved audio in Settings deliberately leaves the queue alone.
+        // The only way to reach a recording Groq will not take: share its audio to another
+        // app, or drop it. Clear saved audio in Settings deliberately leaves the queue alone.
         btnRetryUpload.setOnLongClickListener {
-            confirmDiscardWaitingUploads()
+            showWaitingUploadsMenu()
             true
         }
 
@@ -519,6 +546,24 @@ class MainActivity : AppCompatActivity() {
         consumePendingResult()
         surfaceHeldError()
         offerUnfinishedRecording()
+        showHistoryNoticeIfAny()
+    }
+
+    /**
+     * Says once, in a dialog, when History's file could not be read in full and was set
+     * aside. Until 2.9.0 that happened silently and the next note wrote over the file.
+     */
+    private fun showHistoryNoticeIfAny() {
+        if (isFinishing || isDestroyed) return
+        val notice = TranscriptionHistory.consumeLoadNotice(this) ?: return
+        AlertDialog.Builder(this)
+            .setTitle("History")
+            .setMessage(
+                "$notice\n\nThe kept file is in Stow's Documents folder on this phone. " +
+                    "History → Export or import → Import a backup file can read it back."
+            )
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     /**
@@ -794,6 +839,41 @@ class MainActivity : AppCompatActivity() {
             return
         }
         dispatchRetryUpload()
+    }
+
+    private fun showWaitingUploadsMenu() {
+        val waiting = UploadQueue.load(sharedPreferences).filter { java.io.File(it.path).exists() }
+        if (waiting.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle(if (waiting.size == 1) "1 recording waiting" else "${waiting.size} recordings waiting")
+            .setItems(arrayOf("Share the audio", "Discard waiting uploads")) { _, which ->
+                when (which) {
+                    0 -> shareWaitingAudio(waiting)
+                    1 -> confirmDiscardWaitingUploads()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Sharing sends a copy. The recording stays in the queue. */
+    private fun shareWaitingAudio(waiting: List<UploadQueue.Item>) {
+        if (waiting.size == 1) {
+            shareAudio(java.io.File(waiting.first().path))
+            return
+        }
+        val clock = java.text.SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
+        val labels = waiting.map { item ->
+            val file = java.io.File(item.path)
+            // A watch note's file dates from when the phone received it, not when it was spoken.
+            val madeAt = item.recordedAtMillis.takeIf { it > 0L } ?: file.lastModified()
+            waitingLabel(clock.format(java.util.Date(madeAt)), item.durationSeconds, file.length())
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Share which recording?")
+            .setItems(labels) { _, which -> shareAudio(java.io.File(waiting[which].path)) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun confirmDiscardWaitingUploads() {
@@ -1098,6 +1178,7 @@ class MainActivity : AppCompatActivity() {
         val remainingMillis = retryAt - System.currentTimeMillis()
         if (remainingMillis <= 0) {
             btnRetryUpload.isEnabled = true
+            btnRetryUpload.alpha = 1f
             btnRetryUpload.text = if (waitingUploads > 1) {
                 "Retry $waitingUploads uploads"
             } else {
@@ -1107,7 +1188,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val seconds = ((remainingMillis + 999) / 1000).toInt()
-        btnRetryUpload.isEnabled = false
+        // Dimmed, not disabled: a disabled button ignores a long-press, and the wait is
+        // when the audio is most wanted elsewhere. A tap during the wait does nothing.
+        btnRetryUpload.isEnabled = true
+        btnRetryUpload.alpha = 0.5f
         btnRetryUpload.text = "Retry in ${formatWait(seconds)}"
 
         val runnable = Runnable { tickRetryCountdown() }
@@ -1377,6 +1461,7 @@ class MainActivity : AppCompatActivity() {
         btnPolish.isEnabled = false
         setStatus("Polishing with ${preset.name}...")
 
+        countPolishRequest(getPolishModel())
         polisher.polish(
             rawText = rawText,
             apiKey = apiKey,
@@ -1915,6 +2000,8 @@ class MainActivity : AppCompatActivity() {
                         }
                         updateSelectionBar()
                         adapter.notifyDataSetChanged()
+                        // This load may be the one that found the file unreadable.
+                        showHistoryNoticeIfAny()
                     }
                 }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
@@ -1974,14 +2061,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("History")
             .setView(container)
             .setPositiveButton("Close", null)
-            .setNeutralButton("Export all") { _, _ ->
-                val export = TranscriptionHistory.exportAll(this)
-                if (export == "No recording history found." || export.isBlank()) {
-                    Toast.makeText(this, "Nothing to export", Toast.LENGTH_SHORT).show()
-                } else {
-                    shareText(export, "Export history")
-                }
-            }
+            .setNeutralButton("Export or import") { _, _ -> showHistoryTransferMenu() }
             .create()
         dialogRef = dialog
         historyDialog = dialog
@@ -2018,6 +2098,135 @@ class MainActivity : AppCompatActivity() {
             (dm.widthPixels * 0.94f).toInt(),
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
+    }
+
+    /** Text out through the share sheet, or a backup file out and back in. */
+    private fun showHistoryTransferMenu() {
+        val items = arrayOf(
+            "Share all notes as text",
+            "Save a backup file",
+            "Import a backup file"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Export or import")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        val export = TranscriptionHistory.exportAll(this)
+                        if (export == "No recording history found." || export.isBlank()) {
+                            Toast.makeText(this, "Nothing to export", Toast.LENGTH_SHORT).show()
+                        } else {
+                            shareText(export, "Export history")
+                        }
+                    }
+                    1 -> {
+                        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                        try {
+                            saveBackupLauncher.launch("stow-backup-$stamp.json")
+                        } catch (e: Exception) {
+                            Toast.makeText(this, "No app on this phone can save a file", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    2 -> {
+                        try {
+                            // Some file apps label a .json file as plain text or as unknown.
+                            openBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
+                        } catch (e: Exception) {
+                            Toast.makeText(this, "No app on this phone can open a file", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Writes every note, the Jargon Dictionary and the custom presets to the file the
+     * user picked. No API key and no token goes in it. This is how History moves between
+     * installs, since Android keeps each install's files apart.
+     */
+    private fun writeBackupTo(uri: android.net.Uri) {
+        val appContext = applicationContext
+        val jargon = getJargon()
+        Thread {
+            val message = try {
+                val text = TranscriptionHistory.exportBackup(
+                    appContext,
+                    appVersion = BuildConfig.VERSION_NAME,
+                    jargon = jargon,
+                    customPresets = PolishPresets.exportCustom(appContext)
+                )
+                val stream = appContext.contentResolver.openOutputStream(uri, "wt")
+                    ?: throw java.io.IOException("the file could not be opened")
+                stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                val count = TranscriptionHistory.getAll(appContext).size
+                "Backup saved: " + (if (count == 1) "1 note" else "$count notes") +
+                    ". It holds no API key."
+            } catch (e: Exception) {
+                e.printStackTrace()
+                "Backup not saved: ${e.message ?: "the file could not be written"}"
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    /**
+     * Adds the notes in a backup file that are not here already. Nothing here is changed
+     * or removed. The Jargon Dictionary is taken only when this install has none, and
+     * custom presets only when this install does not have them.
+     */
+    private fun importBackupFrom(uri: android.net.Uri) {
+        val appContext = applicationContext
+        Thread {
+            val message = try {
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        if (out.size() > MAX_BACKUP_BYTES) {
+                            throw IllegalArgumentException("This file is too large to be a Stow backup.")
+                        }
+                    }
+                    out.toByteArray()
+                } ?: throw java.io.IOException("the file could not be opened")
+
+                val result = TranscriptionHistory.importBackup(appContext, String(bytes, Charsets.UTF_8))
+                val saved = result.added == 0 || TranscriptionHistory.flush()
+
+                var tookJargon = false
+                val backupJargon = result.jargon
+                if (!backupJargon.isNullOrBlank() && sharedPreferences.getString("api_jargon", "").isNullOrBlank()) {
+                    sharedPreferences.edit().putString("api_jargon", backupJargon).apply()
+                    WearConfigSync.sync(appContext)
+                    tookJargon = true
+                }
+                val presetsAdded = PolishPresets.importCustom(appContext, result.customPresets)
+                importSummary(result, tookJargon, presetsAdded, saved)
+            } catch (e: IllegalArgumentException) {
+                e.message ?: "This file is not a Stow backup."
+            } catch (e: OutOfMemoryError) {
+                "This file is too large to be a Stow backup."
+            } catch (e: Exception) {
+                e.printStackTrace()
+                "Import failed: ${e.message ?: "the file could not be read"}"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                updatePresetButton()
+                AlertDialog.Builder(this)
+                    .setTitle("Import")
+                    .setMessage(message)
+                    .setPositiveButton("Close", null)
+                    .setNeutralButton("Open History") { _, _ -> showHistoryBrowser() }
+                    .show()
+            }
+        }.start()
     }
 
     private fun showHistoryDetail(entry: TranscriptionHistory.Entry) {
@@ -2237,6 +2446,7 @@ class MainActivity : AppCompatActivity() {
                     apiKey = apiKey,
                     jargon = getJargon().orEmpty(),
                     model = model,
+                    onRequest = { GroqUsage.recordSent(applicationContext, model) },
                     onResponse = { response ->
                         // A 429 here also keeps the next recording off this model. The
                         // re-transcription itself never switches: the user chose it.
@@ -2352,6 +2562,7 @@ class MainActivity : AppCompatActivity() {
         isPolishing = true
         Toast.makeText(this, "Re-polishing with ${preset.name}…", Toast.LENGTH_SHORT).show()
 
+        countPolishRequest(getPolishModel())
         polisher.polish(
             rawText = entry.rawText,
             apiKey = apiKey,
@@ -2762,6 +2973,9 @@ class MainActivity : AppCompatActivity() {
      * release could sit unnoticed.
      */
     private fun checkForUpdatesDaily() {
+        // A debug build is a different app to Android. It would download the release APK
+        // and install it as a second Stow beside itself.
+        if (BuildConfig.DEBUG) return
         val now = System.currentTimeMillis()
         val last = sharedPreferences.getLong(PREF_LAST_UPDATE_CHECK, 0L)
         if (now - last < 24 * 60 * 60 * 1000L) return
@@ -2770,6 +2984,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkForUpdates(silent: Boolean = false) {
+        if (BuildConfig.DEBUG) {
+            if (!silent) {
+                Toast.makeText(this, "This is a debug build. It is updated by hand.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         val client = okhttp3.OkHttpClient()
         val request = okhttp3.Request.Builder()
             .url("https://api.github.com/repos/mds08011/stow/releases/latest")
@@ -2904,6 +3124,20 @@ class MainActivity : AppCompatActivity() {
             val file = java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), fileName)
             if (!file.exists()) return
 
+            // A release carries three APKs, and the watch app shares this app's id and
+            // signing key, so Android would install it over the phone app without a word.
+            val refusal = downloadedApkRefusal(file)
+            if (refusal != null) {
+                file.delete()
+                if (isFinishing || isDestroyed) return
+                AlertDialog.Builder(this)
+                    .setTitle("Update not installed")
+                    .setMessage(refusal)
+                    .setPositiveButton("Close", null)
+                    .show()
+                return
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                 if (isFinishing || isDestroyed) return
                 AlertDialog.Builder(this)
@@ -2950,8 +3184,89 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Why the APK at [file] must not be installed over this app, or null when it may be. */
+    private fun downloadedApkRefusal(file: java.io.File): String? {
+        val info = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_CONFIGURATIONS)
+        } catch (e: Exception) {
+            null
+        } ?: return null // Unreadable: Android's own installer refuses it and says why.
+        return apkRefusal(
+            archivePackage = info.packageName,
+            requiredFeatures = info.reqFeatures?.mapNotNull { it.name }.orEmpty(),
+            ownPackage = packageName
+        )
+    }
+
     companion object {
         private const val PREF_AUTO_POLISH = "auto_polish"
+
+        /** One waiting recording in a list: when it was made, how long and how large. */
+        internal fun waitingLabel(whenText: String, durationSeconds: Int, bytes: Long): String {
+            val length = when {
+                durationSeconds <= 0 -> null
+                durationSeconds < 60 -> "$durationSeconds s"
+                else -> "${durationSeconds / 60} min"
+            }
+            val size = String.format(Locale.US, "%.1f MB", bytes.toDouble() / (1024 * 1024))
+            return listOfNotNull(whenText, length, size).joinToString(" · ")
+        }
+
+        /** A backup is text: years of notes fit in a few MB. Past this it is some other file. */
+        private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+
+        private const val FEATURE_WATCH = "android.hardware.type.watch"
+
+        /**
+         * Why a downloaded APK must not be installed as the phone app's update, or null
+         * when it may be. A watch APK declares the watch feature; the watch app also has
+         * this app's id, so the feature is the only thing that tells them apart.
+         */
+        internal fun apkRefusal(
+            archivePackage: String?,
+            requiredFeatures: List<String>,
+            ownPackage: String
+        ): String? = when {
+            requiredFeatures.any { it == FEATURE_WATCH } ->
+                "The download is a watch app, not the phone app. Nothing was installed. " +
+                    "Get stow-app from the release page."
+            archivePackage != null && archivePackage != ownPackage ->
+                "The download is a different app ($archivePackage). Nothing was installed."
+            else -> null
+        }
+
+        /** The words the Import dialog shows. Exposed for unit tests. */
+        internal fun importSummary(
+            result: TranscriptionHistory.ImportResult,
+            tookJargon: Boolean,
+            presetsAdded: Int,
+            saved: Boolean
+        ): String {
+            val lines = mutableListOf<String>()
+            lines += when (result.added) {
+                0 -> "No new notes. Everything in the file is already in History."
+                1 -> "Added 1 note."
+                else -> "Added ${result.added} notes."
+            }
+            if (result.added > 0 && result.alreadyHere > 0) {
+                lines += if (result.alreadyHere == 1) "1 was already here." else "${result.alreadyHere} were already here."
+            }
+            if (result.unreadable > 0) {
+                lines += if (result.unreadable == 1) {
+                    "1 entry in the file could not be read and was left out."
+                } else {
+                    "${result.unreadable} entries in the file could not be read and were left out."
+                }
+            }
+            if (tookJargon) lines += "Jargon Dictionary taken from the file."
+            if (presetsAdded > 0) {
+                lines += if (presetsAdded == 1) "1 custom preset added." else "$presetsAdded custom presets added."
+            }
+            if (!saved) lines += "The notes are on screen but could not be written to storage. Import again."
+            lines += "A backup holds no API key. Enter the key in Settings."
+            return lines.joinToString("\n")
+        }
 
         /**
          * Picks the phone APK from a GitHub Release assets array so the phone updater

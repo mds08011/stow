@@ -48,7 +48,9 @@ None of this is verifiable in CI. A general "record, transcribe, read the result
 | Polish a real note on `openai/gpt-oss-20b` | v2.8's whole point. Confirm the output still reads like Clean prose and does not arrive truncated — a reasoning model spends part of the token budget thinking | ⬜ |
 | Put a junk id in **Settings → Polish model** | The failure dialog should name the junk id and the raw transcript should survive | ⬜ |
 | Quick Settings tile start/stop | Never exercised on a device. Android 14 restricts starting a microphone service from the background, and whether a tile tap is exempt is unconfirmed | ⬜ |
-| A note of 30 minutes or more uploads and transcribes | v2.8.4's timeout fix. The reason for the release | ⬜ |
+| A note of 30 minutes or more uploads and transcribes | v2.8.4's timeout fix. The reason for the release. From v2.9.0 it goes in pieces: one note in History, no words lost or doubled where the pieces meet, no `[No speech heard ...]` line where there was speech, and the recording still plays from History | ⬜ |
+| Record 25 minutes with Groq's hourly audio nearly used up | v2.9.0: the run stops with "N of M pieces of this recording are transcribed and kept", and Retry after the wait finishes the note without sending the finished pieces again | ⬜ |
+| Long-press Retry with a recording waiting, then Share the audio | v2.9.0: the recording opens in the app chosen, and is still behind Retry afterwards | ⬜ |
 | Record, lock the screen, stop from the notification, unlock | v2.8.4: the result screen opens with the text copied and the button reads Start Recording | ⬜ |
 | Start from the tile, then open Stow | v2.8.4: the screen shows Stop Recording and a timer at the right elapsed time | ⬜ |
 | Rotate the phone mid-recording | v2.8.4: the timer and Stop Recording survive | ⬜ |
@@ -65,6 +67,13 @@ None of this is verifiable in CI. A general "record, transcribe, read the result
 | Watch BT handoff -> phone notification **Copy** action from another app | v2.9.0: raw transcript lands in History as `Watch mic`, copies by entry ID without pulling focus from the active app, and status snippet returns to watch | ⬜ |
 | Save/edit API key and Jargon in Phone Stow -> watch receives config | v2.9.0: `WearConfigSync` pushes key and Jargon to watch automatically | ⬜ |
 | Disconnect phone / BT off -> dictate on watch over LTE -> reconnect | v2.9.0: watch transcribes directly via Groq, opens full transcript on tap, and syncs back to Phone Stow History (`Watch mic (LTE/Wi-Fi)`) with original timestamp | ⬜ |
+| **History → Export or import → Save a backup file**, then **Import a backup file** on the same phone | v2.9.0: the file lands where it was saved, and the import says every note is already here | ⬜ |
+| Save a backup in a debug install, import it in the release install | v2.9.0: the notes and custom presets arrive, the Jargon Dictionary arrives only if the release install has none, and no API key does | ⬜ |
+| Tap the watch Tile and stop at once without speaking, phone out of range | v2.9.0: the watch says **No speech heard**, the queue count does not rise, and the next note goes through. This assumes Groq answers a silent clip with an empty transcript, which is untested | ⬜ |
+| The History notice: put one broken entry in a debug install's `stow_history.json`, open Stow | v2.9.0: a dialog names the kept file, the other notes are all there, and the dialog does not come back | ⬜ |
+| Same blank note with the phone in range | v2.9.0: the phone shows **No speech heard. Nothing was saved.** and no Retry button | ⬜ |
+| Tap the usage block after a few notes, some from the watch on LTE | v2.9.0: each model shows Groq's count and `Stow sent N in 24 h`, with the watch's share | ⬜ |
+| Right after the first three-APK release: `gh api repos/mds08011/stow/releases/latest --jq '.assets[0].name'` | v2.9.0: prints `stow-app-v2.9.0.apk`. A phone on 2.8.9 installs whatever is first, so this is what keeps the watch app off it | ⬜ |
 | Launcher icon against other home-screen icons | Geometry is correct; visual weight is a judgement call | ⬜ |
 
 ### 3. Tune the quality thresholds against real recordings
@@ -105,7 +114,7 @@ Each of these has been considered and turned down. Reopening one means arguing a
 | **On-device transcription** (Whisper tiny, Vosk) | Contradicts the whole premise — the app exists so the phone does not run a model. Adds 40–100 MB to the APK and drains battery. |
 | **Summarisation, expansion, action-item extraction** | Violates light-touch polish. A "summarise" button would be the first feature to break principle 3. |
 | **Speaker diarisation** | Needs a larger model and a paid tier; solves a problem single-speaker field notes do not have. |
-| **Cloud sync / accounts / multi-device history** | Requires a backend and an account system. **Export all → share sheet** already covers cross-device access for free. |
+| **Cloud sync / accounts / multi-device history** | Requires a backend and an account system. **Export or import** already covers cross-device access for free: text through the share sheet, or a backup file that another install imports. |
 | **Paid Groq tier or alternate paid providers** | Breaks principle 2 outright. |
 | **Play Store distribution** | Sideloading from GitHub Releases is the intended path. Play policy would force changes to the battery-optimisation prompt and the in-app updater. |
 | **Bluetooth headset mic routing (A.4)** | Declined 2026-07-30 after the phone mic tested well at 16 kHz. HFP audio is telephony-processed and likely transcribes worse, and the most probable bug is a silent fallback to the internal mic — July's failure again. Reopen only if hands-free capture becomes a real need; see §1 above. |
@@ -116,6 +125,6 @@ Before cutting a release:
 
 1. Build check green (`assembleDebug`, `assembleRelease`, unit tests).
 2. Signing secrets configured — see [release-signing.md](release-signing.md).
-3. Version bumped together in `app/build.gradle.kts`, `wear/build.gradle.kts`, and the README.
+3. Version bumped together in `app/build.gradle.kts`, `wear/build.gradle.kts`, `watchface/build.gradle.kts`, and the README.
 4. `CHANGELOG.md` updated.
 5. Device-tested: background during upload, pause/resume duration, upload retry.

@@ -16,7 +16,13 @@ object WearPendingQueue {
         val path: String,
         val durationSeconds: Int,
         val recordedAtMillis: Long,
-        val target: String = WearProtocol.TARGET_NOTE
+        val target: String = WearProtocol.TARGET_NOTE,
+        /**
+         * Groq turned this recording down for good when the watch sent it on its own, or
+         * it is too large to send. The watch does not send it to Groq again. It still
+         * goes to Phone Stow over Bluetooth, where it can be seen and dealt with.
+         */
+        val directRejected: Boolean = false
     )
 
     fun parse(json: String?): List<Item> {
@@ -35,7 +41,8 @@ object WearPendingQueue {
                         path = path,
                         durationSeconds = obj.optInt("duration", 0).coerceAtLeast(0),
                         recordedAtMillis = obj.optLong("recordedAt", 0L),
-                        target = WearProtocol.sanitizeTarget(WearProtocol.stringOrEmpty(obj, "target"))
+                        target = WearProtocol.sanitizeTarget(WearProtocol.stringOrEmpty(obj, "target")),
+                        directRejected = obj.optBoolean("directRejected", false)
                     )
                 }
             }
@@ -54,6 +61,7 @@ object WearPendingQueue {
                     .put("duration", item.durationSeconds)
                     .put("recordedAt", item.recordedAtMillis)
                     .put("target", WearProtocol.sanitizeTarget(item.target))
+                    .apply { if (item.directRejected) put("directRejected", true) }
             )
         }
         return array.toString()
@@ -64,4 +72,7 @@ object WearPendingQueue {
 
     fun removeById(items: List<Item>, noteId: String): List<Item> =
         items.filter { it.noteId != noteId }
+
+    fun markDirectRejected(items: List<Item>, noteId: String): List<Item> =
+        items.map { if (it.noteId == noteId) it.copy(directRejected = true) else it }
 }

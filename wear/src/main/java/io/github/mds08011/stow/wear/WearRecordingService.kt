@@ -66,6 +66,7 @@ class WearRecordingService : Service() {
         private const val NOTIFICATION_ID = 101
         private const val WAKELOCK_TIMEOUT_MS = 10L * 60 * 1000
         private const val TRANSFER_INTERRUPTED_DETAIL = "Transfer interrupted"
+        private const val NO_SPEECH_STATUS = "No speech heard"
 
         const val ACTION_START = "io.github.mds08011.stow.wear.ACTION_START"
         const val ACTION_STOP = "io.github.mds08011.stow.wear.ACTION_STOP"
@@ -205,8 +206,11 @@ class WearRecordingService : Service() {
                             result.syncedToPhone -> "Done: "
                             else -> "Done (LTE): "
                         }
-                        liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
+                        liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72) +
+                            PhoneTransferClient.noSpeechSuffix(result.noSpeechCount)
                         vibrateDone(context)
+                    } else if (result.noSpeechCount > 0) {
+                        liveStatusText = NO_SPEECH_STATUS
                     }
                 }
                 is PhoneTransferClient.FlushResult.Waiting -> {
@@ -568,8 +572,11 @@ class WearRecordingService : Service() {
                                         result.syncedToPhone -> "Done: "
                                         else -> "Done (LTE): "
                                     }
-                                    liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72)
+                                    liveStatusText = prefix + WearProtocol.previewSnippet(result.lastText, maxLen = 72) +
+                                        PhoneTransferClient.noSpeechSuffix(result.noSpeechCount)
                                     vibrateDone(this@WearRecordingService)
+                                } else if (result.noSpeechCount > 0) {
+                                    liveStatusText = NO_SPEECH_STATUS
                                 }
                             }
                             is PhoneTransferClient.FlushResult.Waiting -> {

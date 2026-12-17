@@ -85,7 +85,9 @@ object AudioTranscriber {
         onSuccess: (TranscriptionResponse.Parsed) -> Unit,
         onError: (String) -> Unit,
         /** Called with every response, for [GroqUsage]. Runs on OkHttp's thread. */
-        onResponse: (Response) -> Unit = {}
+        onResponse: (Response) -> Unit = {},
+        /** Called as the request goes out, before any answer, for [GroqUsage]. */
+        onRequest: () -> Unit = {}
     ) {
         if (!file.exists()) {
             onError("Saved audio is no longer available")
@@ -96,7 +98,13 @@ object AudioTranscriber {
             return
         }
 
-        client.newCall(buildRequest(file, apiKey, jargon, model)).enqueue(object : Callback {
+        val request = buildRequest(file, apiKey, jargon, model)
+        try {
+            onRequest()
+        } catch (e: Exception) {
+            android.util.Log.w("AudioTranscriber", "usage record failed", e)
+        }
+        client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onError("Transcription failed: ${e.message ?: "network error"}")
             }
@@ -114,7 +122,13 @@ object AudioTranscriber {
                 }
                 val parsed = TranscriptionResponse.parse(body)
                 if (parsed == null) {
-                    onError("Could not read the transcription response")
+                    onError(
+                        if (TranscriptionResponse.isNoSpeech(body)) {
+                            "No speech heard in this recording"
+                        } else {
+                            "Could not read the transcription response"
+                        }
+                    )
                     return
                 }
                 onSuccess(parsed)

@@ -6,7 +6,7 @@ Versions before 2.5 are reconstructed from git history and are less detailed.
 
 ## [2.9.0] — 2026-12-12
 
-Adds the Wear OS companion app (`stow-wear-v2.9.0.apk`), the optional declarative WFF v2 **Stow Field** watch face (`stow-watchface-v2.9.0.apk`), background clipboard auto-copy for watch dictations, a redesigned History browser, and optional HTTPS Webhook Drop / Wrist Reply Bridge support alongside the phone app. Remaining device checks on phone and watch are listed in [docs/roadmap.md](docs/roadmap.md).
+Adds the Wear OS companion app (`stow-wear-v2.9.0.apk`), the optional declarative WFF v2 **Stow Field** watch face (`stow-watchface-v2.9.0.apk`), background clipboard auto-copy for watch dictations, a redesigned History browser, History backup and import, and optional HTTPS Webhook Drop / Wrist Reply Bridge support alongside the phone app. Remaining device checks on phone and watch are listed in [docs/roadmap.md](docs/roadmap.md).
 
 ### Added
 - **Wear OS companion app (`:wear` and `:wear-common`).** Shares `applicationId` (`io.github.mds08011.stow`) and the release signing keystore with the phone app so Wear OS Data Layer pairs automatically. Includes a circular recording screen, foreground recording service with Wear Ongoing Activity, a Wear OS Tile, and a discreet 3-bar watch-face Complication that start recording in one tap.
@@ -19,8 +19,31 @@ Adds the Wear OS companion app (`stow-wear-v2.9.0.apk`), the optional declarativ
 - **One-tap Copy action on the phone notification.** Phone Stow's "Transcription ready" notification includes a **Copy** button backed by a translucent `QuickCopyActivity`, copying the specific note by entry ID without pulling you out of the app you are already using.
 - **Three-APK release pipeline and side-by-side debug builds.** `.github/workflows/release.yml` checks version parity across `:app`, `:wear`, and `:watchface`, signs and verifies all three APKs against the pinned signing certificate SHA-256, and publishes `stow-app-v*.apk`, `stow-wear-v*.apk`, and `stow-watchface-v*.apk` pinned to `target_commitish: ${{ github.sha }}`. Phone Stow's in-app updater filters out watch APKs (`selectPhoneApkUrl`). Debug builds append `.debug` (`Stow Debug`) so test installs never touch a signed release install or its History.
 
+- **History backup and import.** **History → Export or import** saves every note, the Jargon Dictionary and custom presets to one JSON file, and reads such a file back. Import adds only the notes that are not already there, matched by note and by watch note, and changes nothing that is. The file holds no API key and no token. This is how History moves from one install to another, such as from a debug build to a release build.
+- **The usage detail shows Groq's count and Stow's count side by side.** Groq's request figure covers every app on the key. Under it, `Stow sent N in 24 h` is what this phone sent, with how many were refused or failed, how many got no answer, and how many the watch sent on its own.
+
+### Changed
+- **A request is counted when it is sent, not when it is answered.** An upload that timed out after Groq had the audio, or an answer lost on the way back, was never counted. Both now show as "no answer".
+- **The watch reports the Groq requests it makes on its own.** They ride along with the note when it syncs, and the note's audio counts toward that model's hourly and daily audio.
+
+### Fixed
+- **A history file that fails to read is never written over.** Until now a file that failed to read or parse once loaded as an empty History, and the next note replaced the file. Now one entry that will not parse is left out and the rest are kept. A file that will not parse at all is kept as `stow_history.unreadable-<date>.json`, and History falls back to the copy from before the last write, `stow_history.json.bak`, which every write now leaves behind. Stow says so in a dialog the next time it is opened. If the file can be neither read nor set aside, nothing is written until it can.
+- **A recording with no speech in it is not sent again.** When Groq answers with an empty transcript, the recording is finished: nothing is saved and nothing goes to Retry. On the watch, a blank recording of 10 seconds or less is deleted. A longer one is kept and gets one more try on the phone over Bluetooth, in case it was speech too quiet to transcribe. On the watch a blank recording used to stay queued, hold up every note behind it, and go to Groq again each time the queue was flushed. On the phone it went to Retry as "Error parsing response" and cost a request on every tap. An answer that cannot be read at all still keeps the audio for a retry.
+- **The watch stops sending Groq a recording it turned down for good.** A recording that is too large, or that Groq rejects as a bad request, is parked. It still goes to the phone over Bluetooth. A rejected API key, a missing model or a timeout on Groq's side is no longer treated as a problem with the recording.
+- **The updater cannot put the watch app on the phone.** Stow 2.8.9 and earlier install the first APK listed in a release, and the watch app shares the phone app's ID and key. The phone APK is first by name, and the release workflow now creates the release with the phone APK alone and adds the watch APKs after. From this version the phone also checks a downloaded APK and refuses one built for a watch.
+- **A debug build no longer offers release updates.** It would have installed the release as a second app.
+- **A long recording goes to Groq in pieces.** A recording over 20 minutes or 20 MB is cut into pieces of 10 minutes or less, at a pause where one is close by, and the transcripts are joined into one note. Until now it went whole, and one Groq would not take stayed in Retry until it was discarded. A run that stops at a rate limit keeps the pieces it has done, and Retry carries on from the next one. The recording stays in the queue until the whole note is saved. A shorter recording Groq refuses whole as too large is tried again in pieces of half its length or less.
+- **A stretch with no speech is marked in the note**, as `[No speech heard from 10:00 to 20:05]`, so a note sent in pieces never reads as whole when part of it came back empty. If no piece has speech in it, or a recording cannot be cut, it is sent whole as before when it is under 24 MB, and otherwise stays in Retry.
+- **Share a waiting recording.** Long-press Retry to share the audio of a recording that has not been transcribed, or to discard the waiting uploads. It works while Retry is counting down too. Until now a waiting recording could not leave the phone.
+- **A size refusal shows Groq's own sentence**, so it says which limit was hit.
+
 ### Not in this release
+- **A long recording on the Free tier can take more than one sitting.** The two models allow 30 minutes of audio an hour each, so a recording over an hour, or a shorter one when part of the hour is already used, stops part way and waits for Retry.
+- **Pieces are sent from the phone only.** The watch still hands a long recording to the phone. **Re-transcribe** from History still sends the recording whole.
+- **The cutting has not been run on a phone yet.** Unit tests cover the plan, the pause finder, the progress file and the joining. See the device checks in `docs/roadmap.md`.
 - **Watch dictations stay raw.** Auto-polish is skipped for watch-originated audio; polish from Phone Stow History if needed.
+- **A backup holds no recordings.** It carries text. A note imported from another install cannot be re-transcribed.
+- **A request the watch spent on a blank recording** reaches the phone's count with the watch's next synced note, under "refused or failed".
 
 ## [2.8.9] — 2026-12-04
 
