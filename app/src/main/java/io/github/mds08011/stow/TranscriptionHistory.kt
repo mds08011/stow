@@ -80,6 +80,12 @@ object TranscriptionHistory {
         Thread(runnable, "stow-history-writer")
     }
 
+    /**
+     * The text of the line that marks a recording with nothing in it. The recording left
+     * the Retry queue without a transcript, and this says where it went.
+     */
+    const val NOTHING_RECORDED_TEXT = "No speech recorded"
+
     data class Entry(
         val id: String,
         val timestampMillis: Long,

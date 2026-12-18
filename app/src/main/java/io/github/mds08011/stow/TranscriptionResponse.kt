@@ -42,6 +42,25 @@ object TranscriptionResponse {
     }
 
     /**
+     * True when [body] is Groq's refusal of a recording with no audio in it: a tap and an
+     * instant stop, or a file the recorder never wrote sound into. Groq answers 400 with
+     * the code `audio_too_short`. The same file gets the same answer every time, so the
+     * caller finishes the recording and does not retry it. Any other 400 is not this.
+     */
+    fun isAudioTooShort(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val error = try {
+            JSONObject(body).optJSONObject("error")
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        if (error.isNull("code")) return false
+        return (error.opt("code") as? String) == AUDIO_TOO_SHORT_CODE
+    }
+
+    private const val AUDIO_TOO_SHORT_CODE = "audio_too_short"
+
+    /**
      * Returns null only when there is no usable transcript. Missing or malformed statistics
      * degrade to null metrics rather than losing the transcription — a diagnostic must never
      * cost the user their note.

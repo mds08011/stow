@@ -49,6 +49,35 @@ class NoSpeechAndRequestCountTest {
     }
 
     @Test
+    fun `a recording too short to hold any audio is parked for the phone and never deleted here`() {
+        val tooShort = """{"error":{"message":"Audio file is too short. Minimum audio length is 0.01 seconds.",""" +
+            """"type":"invalid_request_error","code":"audio_too_short"}}"""
+
+        assertTrue(GroqWhisperClient.isAudioTooShort(tooShort))
+        val result = GroqWhisperClient.resultFor(GroqWhisperClient.outcomeFor(400, tooShort), turbo, mapOf(turbo to 1))
+        // Not NoSpeech: the watch deletes a short recording with that result.
+        val failure = result as GroqWhisperClient.Result.Failure
+        assertEquals("No speech recorded", failure.message)
+        assertFalse(failure.retryable)
+        assertTrue(failure.itemSpecific)
+        assertEquals(mapOf(turbo to 1), failure.requests)
+    }
+
+    @Test
+    fun `only a 400 with that code counts as too short`() {
+        val tooShort = """{"error":{"code":"audio_too_short"}}"""
+        // The same words under another status are that status's answer.
+        assertEquals(GroqWhisperClient.ModelOutcome.RateLimited, GroqWhisperClient.outcomeFor(429, tooShort))
+        assertTrue(GroqWhisperClient.outcomeFor(500, tooShort) is GroqWhisperClient.ModelOutcome.Fail)
+        for (body in listOf("{}", "", "not json", """{"error":{"code":"invalid_file"}}""", """{"error":"audio_too_short"}""")) {
+            assertFalse(body, GroqWhisperClient.isAudioTooShort(body))
+            val outcome = GroqWhisperClient.outcomeFor(400, body) as GroqWhisperClient.ModelOutcome.Fail
+            assertTrue(body, outcome.itemSpecific)
+        }
+        assertFalse(GroqWhisperClient.isAudioTooShort(null))
+    }
+
+    @Test
     fun `a recording Groq turns down for good is the recording's own problem`() {
         for (status in listOf(400, 413, 422)) {
             val outcome = GroqWhisperClient.outcomeFor(status, "{}") as GroqWhisperClient.ModelOutcome.Fail

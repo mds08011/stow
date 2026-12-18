@@ -231,7 +231,6 @@ class MainActivity : AppCompatActivity() {
                         // Not simply hidden: a recording too large to send may still be waiting.
                         refreshRetryButton()
 
-                        surfaceHeldError()
                         val batch = intent.getIntExtra(RecordingService.EXTRA_BATCH_COUNT, 0)
                         if (batch > 1) {
                             Toast.makeText(
@@ -263,6 +262,9 @@ class MainActivity : AppCompatActivity() {
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
+                        // After the result is up. Before it, the reason went to the status
+                        // line, and showing the result cleared that line again.
+                        surfaceHeldError()
                     }
                     RecordingService.STATE_QUIET_DONE -> {
                         // Notes sent without a tap went to History. The screen is left
@@ -289,6 +291,8 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         message?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+                        // A recording Groq refused during a run that otherwise went through.
+                        if (!failed) surfaceHeldError()
                         // A note sent while away left a notification that nothing else
                         // clears, since a quiet run hands no result to the screen.
                         if (count > 0) {
@@ -896,6 +900,8 @@ class MainActivity : AppCompatActivity() {
                 val paths = waiting.map { it.path }.toSet()
                 UploadQueue.update(sharedPreferences) { queue -> queue.filter { it.path !in paths } }
                 paths.forEach { java.io.File(it).delete() }
+                // Whatever was held about them no longer applies.
+                RecordingService.liveLastError = null
                 setStatus("")
                 refreshRetryButton()
                 Toast.makeText(this, "Waiting uploads discarded", Toast.LENGTH_SHORT).show()

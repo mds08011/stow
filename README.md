@@ -254,6 +254,7 @@ The usual cause is microphone distance.
 * **Export or import → Share all notes as text** and **Export note** use the Android share sheet (save to Files, email, messaging, etc.).
 * **Save a backup file** and **Import a backup file** use Android's file picker. The backup is a JSON file that Import reads back. Use it to move History to another install.
 * "No speech heard. Nothing was saved." means Groq transcribed the recording and found no words in it. The recording is not sent again. On the watch, a blank recording longer than 10 seconds is kept and tried once more on the phone.
+* A line that reads **No speech recorded** marks a recording with no audio in it, such as a tap and an instant stop. Groq refuses such a file every time, so Stow takes it out of Retry and leaves this line where the note would have been. This happens only to a file of 16 KB or less, about four seconds. A larger one stays under Retry whatever Groq says. If the file holds anything at all, it can be shared from the line for as long as Stow keeps that recording.
 * **Re-polish** uses the same light polish prompt as the main **Polish** button and needs network access.
 * Older installs that only had a plain-text log are migrated into structured history on first open of the new history UI.
 

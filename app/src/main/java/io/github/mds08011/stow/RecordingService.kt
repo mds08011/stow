@@ -277,6 +277,51 @@ class RecordingService : Service() {
             return "\nGroq said: " + if (message.length <= 240) message else message.take(240).trimEnd() + "…"
         }
 
+        /**
+         * True when Groq's refusal is about the one recording and not about the key, the
+         * model, a limit or a passing fault on Groq's side. The recordings behind such a
+         * one are still worth sending, so it steps aside and the run carries on.
+         */
+        internal fun refusalIsTheRecordings(status: Int, body: String? = null): Boolean =
+            status in 400..499 && status !in NOT_THE_RECORDING && !refusalNamesTheModel(body)
+
+        /**
+         * Groq retires models with a 400 whose code is `model_decommissioned`, and names
+         * an unknown one with `model_not_found`. Every recording would get that answer.
+         */
+        private fun refusalNamesTheModel(body: String?): Boolean {
+            if (body.isNullOrBlank()) return false
+            val error = try {
+                org.json.JSONObject(body).optJSONObject("error")
+            } catch (e: Exception) {
+                null
+            } ?: return false
+            if (error.isNull("code")) return false
+            return (error.opt("code") as? String)?.startsWith("model_") == true
+        }
+
+        /**
+         * Whether Groq's answer takes the recording out of the queue as one with nothing
+         * in it: its "too short" refusal, and a file too small to hold speech. Both.
+         */
+        internal fun leavesAsEmpty(status: Int, body: String?, bytes: Long): Boolean =
+            status == 400 && TranscriptionResponse.isAudioTooShort(body) && isEmptyRecording(bytes)
+
+        /** Key, key, model or address, three passing faults, rate limit. */
+        private val NOT_THE_RECORDING = setOf(401, 403, 404, 408, 409, 425, 429)
+
+        /**
+         * One line for the end of a run about recordings that stepped aside during it.
+         * [others] is true when the line follows the failure of a different recording.
+         */
+        internal fun setAsideNote(count: Int, others: Boolean): String = when {
+            count <= 0 -> ""
+            others && count == 1 -> "Groq also refused 1 other recording. It stays under Retry.\n"
+            others -> "Groq also refused $count other recordings. They stay under Retry.\n"
+            count == 1 -> "Groq refused 1 recording. It stays under Retry.\n"
+            else -> "Groq refused $count recordings. They stay under Retry.\n"
+        }
+
         /** Turns a non-2xx into something worth reading, rather than a status plus JSON. */
         fun describeApiError(status: Int, body: String?): String = when {
             status == 401 || status == 403 ->
@@ -300,6 +345,34 @@ class RecordingService : Service() {
         /** For the screen, and for the watch's one status line. */
         private const val NO_SPEECH_MESSAGE = "No speech heard. Nothing was saved."
         private const val NO_SPEECH_SHORT = "No speech heard"
+
+        /** A recording with no audio in it: empty, or too short for Groq to take. */
+        private const val NOTHING_RECORDED_MESSAGE =
+            "No speech recorded. The recording was empty, so it is not sent again. History has a line for it."
+        private const val NOTHING_RECORDED_WAITING =
+            "A waiting recording was empty. History has a line for it."
+        private const val NOTHING_RECORDED_UNMARKED =
+            "No speech recorded, but History could not be written. The recording was kept."
+
+        /**
+         * About four seconds at the capture bit rate. A tap and an instant stop leaves a
+         * file of a few KB: the container and no sound.
+         */
+        internal const val EMPTY_AUDIO_MAX_BYTES = 16L * 1024
+
+        /**
+         * Whether Groq's "too short" may take a recording out of the queue. Groq's word
+         * alone is not enough: a file large enough to hold speech stays under Retry,
+         * where its audio can still be shared, whatever Groq made of it.
+         */
+        internal fun isEmptyRecording(bytes: Long): Boolean = bytes <= EMPTY_AUDIO_MAX_BYTES
+
+        /**
+         * The History line for a recording with nothing in it keeps the audio only when
+         * there is any: a file of no bytes has nothing to play or share.
+         */
+        internal fun emptyRecordingAudioPath(path: String, bytes: Long): String? =
+            path.takeIf { bytes > 0L }
 
         /** Under the audio folder: the progress of recordings sent in pieces. */
         private const val PIECES_DIR_NAME = "pieces"
@@ -573,6 +646,9 @@ class RecordingService : Service() {
     /** Notes transcribed so far in the current run. */
     @Volatile
     private var runSuccesses = 0
+    /** Recordings Groq refused in the current run that stepped aside for the ones behind. */
+    @Volatile
+    private var runSetAside = 0
 
     @Volatile
     private var apiKey: String = ""
@@ -985,6 +1061,7 @@ class RecordingService : Service() {
                     uploadInFlight = true
                     retryRun.clear()
                     runSuccesses = 0
+                    runSetAside = 0
                     false
                 }
             }
@@ -1111,6 +1188,7 @@ class RecordingService : Service() {
             WearStatusSender.send(this@RecordingService, origin.nodeId, origin.noteId, status, detail)
         }
         val landed = runSuccesses
+        val aside = setAsideNote(runSetAside, others = true)
         synchronized(chainLock) {
             retryRun.clear()
             uploadInFlight = false
@@ -1125,7 +1203,7 @@ class RecordingService : Service() {
                 0 -> ""
                 1 -> "1 earlier note was transcribed and saved to History.\n"
                 else -> "$earlierCount earlier notes were transcribed and saved to History.\n"
-            }
+            } + aside
             settleLiveState()
             if (isRecording || uploadInFlight) {
                 // A newer recording, or its upload, has the screen. It is not
@@ -1139,6 +1217,8 @@ class RecordingService : Service() {
                 // next return, like any failure the screen missed.
                 quietRun = false
                 if (prefs().getBoolean(PREF_UI_VISIBLE, false)) {
+                    // The toast carries the whole message, so nothing is held for later.
+                    liveLastError = null
                     sendQuietDone(failed = true, text = earlier + message)
                 } else {
                     liveLastError = earlier + message
@@ -1156,24 +1236,87 @@ class RecordingService : Service() {
     }
 
     /**
+     * Groq refused this one recording, and would refuse it again. It keeps its audio and
+     * its place under Retry, at the back, and the run carries on with the recordings
+     * behind it: one bad file must not hold up the rest. With nothing behind it, this is
+     * an ordinary failure and the screen says why.
+     *
+     * When the run then ends on a note, the reason is held for the screen, which shows
+     * it with that note or on its next return.
+     */
+    private fun stepAside(file: File, durationSeconds: Int, message: String) {
+        val next = synchronized(chainLock) {
+            var candidate = retryRun.poll()
+            while (candidate != null && !File(candidate.path).exists()) {
+                candidate = retryRun.poll()
+            }
+            candidate
+        }
+        if (next == null) {
+            failUpload(file, durationSeconds, message)
+            return
+        }
+        recordUploadFailure(file, durationSeconds, autoSend = false)
+        watchOrigins[file.absolutePath]?.let { origin ->
+            WearStatusSender.send(
+                this,
+                origin.nodeId,
+                origin.noteId,
+                WearProtocol.STATUS_ERROR,
+                WearProtocol.previewSnippet(message, maxLen = 80)
+            )
+        }
+        runSetAside++
+        liveLastError = setAsideNote(runSetAside, others = false) + message
+        android.util.Log.i(TAG, "a refused recording stepped aside; ${retryRun.size + 1} still to send")
+        sendAudioToGroq(File(next.path), next.durationSeconds)
+    }
+
+    /**
      * A recording Groq heard no speech in is finished with, not failed. It leaves the
      * queue, nothing is saved to History, and the run carries on with whatever is behind
      * it. The audio file is not deleted here: it ages out with the other kept recordings.
+     *
+     * [nothingRecorded] is the recording with no audio in it at all: a file of no bytes,
+     * or one Groq refuses as too short. It leaves the queue the same way, and History
+     * gets one line for it, so a note that was dictated and never arrived can be traced.
      */
-    private fun finishNoSpeech(file: File) {
+    private fun finishNoSpeech(file: File, durationSeconds: Int = 0, nothingRecorded: Boolean = false) {
+        var keptAudio: String? = null
+        if (nothingRecorded) {
+            keptAudio = try {
+                emptyRecordingAudioPath(file.absolutePath, file.length())
+            } catch (e: Exception) {
+                file.absolutePath
+            }
+            val marked = markNothingRecorded(file, durationSeconds, keptAudio)
+            if (!marked && keptAudio != null) {
+                // Without the line nothing would point at the file. It stays in the queue.
+                failUpload(file, durationSeconds, NOTHING_RECORDED_UNMARKED)
+                return
+            }
+            if (keptAudio == null) {
+                try {
+                    file.delete()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
         val origin = watchOrigins.remove(file.absolutePath)
         try {
             routes.remove(file.absolutePath)
             clearUploadFailure(file)
             clearRecordingPending(file)
-            cleanupAudioCache(keepPath = null)
+            cleanupAudioCache(keepPath = keptAudio)
         } catch (e: Exception) {
             e.printStackTrace()
         }
+        val shortLine = if (nothingRecorded) TranscriptionHistory.NOTHING_RECORDED_TEXT else NO_SPEECH_SHORT
         // The watch gave up its copy when the phone took the audio, so this is only for
         // its status line. Not STATUS_DONE: there is no transcript to show or buzz for.
         if (origin != null && origin.nodeId.isNotBlank()) {
-            WearStatusSender.send(this, origin.nodeId, origin.noteId, WearProtocol.STATUS_ERROR, NO_SPEECH_SHORT)
+            WearStatusSender.send(this, origin.nodeId, origin.noteId, WearProtocol.STATUS_ERROR, shortLine)
         }
 
         val next = synchronized(chainLock) {
@@ -1203,7 +1346,8 @@ class RecordingService : Service() {
                 landedUnseen = 0
                 // With nothing else landed, the toast is the only word on where the
                 // waiting note went.
-                sendQuietDone(failed = false, text = if (batch == 0) NO_SPEECH_WAITING else null, count = batch)
+                val waiting = if (nothingRecorded) NOTHING_RECORDED_WAITING else NO_SPEECH_WAITING
+                sendQuietDone(failed = false, text = if (batch == 0) waiting else null, count = batch)
             } else {
                 val earlierCount = landed + landedUnseen
                 landedUnseen = 0
@@ -1211,15 +1355,57 @@ class RecordingService : Service() {
                     0 -> ""
                     1 -> "1 earlier note was transcribed and saved to History.\n"
                     else -> "$earlierCount earlier notes were transcribed and saved to History.\n"
-                }
-                broadcastState(STATE_ERROR, earlier + NO_SPEECH_MESSAGE)
+                } + setAsideNote(runSetAside, others = true)
+                broadcastState(
+                    STATE_ERROR,
+                    earlier + if (nothingRecorded) NOTHING_RECORDED_MESSAGE else NO_SPEECH_MESSAGE
+                )
                 // Away from the screen this is the only sign, as for a failed upload. A
                 // watch note already says so on the watch.
                 if (origin == null && !prefs().getBoolean(PREF_UI_VISIBLE, false)) {
-                    showNoSpeechNotification()
+                    showNoSpeechNotification(nothingRecorded)
                 }
             }
             stopIfIdle()
+        }
+    }
+
+    /**
+     * Puts the History line for a recording with nothing in it. [keptAudio] is the file
+     * the line points at, or null for a file of no bytes. False when the line could not
+     * be put.
+     */
+    private fun markNothingRecorded(file: File, durationSeconds: Int, keptAudio: String?): Boolean {
+        val path = file.absolutePath
+        return try {
+            val route = routes[path] ?: if (isWatchAudioFile(path)) {
+                WearProtocol.WATCH_ROUTE_LABEL to WearProtocol.CAPTURE_SAMPLE_RATE
+            } else {
+                null
+            }
+            val origin = watchOrigins[path]
+            // A phone recording has no note id to tell a second try from the first.
+            val already = keptAudio != null && TranscriptionHistory.getAll(this).any {
+                it.audioPath == keptAudio && it.rawText == TranscriptionHistory.NOTHING_RECORDED_TEXT
+            }
+            if (already) return TranscriptionHistory.flush()
+            val entry = TranscriptionHistory.add(
+                context = this,
+                rawText = TranscriptionHistory.NOTHING_RECORDED_TEXT,
+                durationSeconds = durationSeconds.takeIf { it > 0 },
+                timestampMillis = origin?.recordedAtMillis?.takeIf { it > 0L }
+                    ?: file.lastModified().takeIf { it > 0L }
+                    ?: System.currentTimeMillis(),
+                routeLabel = route?.first,
+                routeSampleRate = route?.second,
+                audioPath = keptAudio,
+                sourceNoteId = origin?.noteId?.takeIf { it.isNotBlank() } ?: extractWatchNoteId(path)
+            )
+            // On disk, or it does not count: the line is all that points at the file.
+            entry != null && TranscriptionHistory.flush()
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "could not mark an empty recording in History", e)
+            false
         }
     }
 
@@ -1376,6 +1562,7 @@ class RecordingService : Service() {
             retryRun.clear()
             retryRun.addAll(run.drop(1))
             runSuccesses = 0
+            runSetAside = 0
             // A quiet run never starts under a recording; the screen checks, and so does this.
             quietRun = quiet && !isRecording
         }
@@ -1411,7 +1598,8 @@ class RecordingService : Service() {
         val target = WearProtocol.sanitizeTarget(intent.getStringExtra(EXTRA_WATCH_TARGET))
         val recordedAtMillis = intent.getLongExtra(EXTRA_WATCH_RECORDED_AT, 0L).coerceAtLeast(0L)
         val file = path?.let { File(it) }
-        if (file == null || !file.exists() || file.length() == 0L) {
+        // A file of no bytes goes on: it is marked in History and the watch is told.
+        if (file == null || !file.exists()) {
             stopIfIdle()
             return
         }
@@ -1465,6 +1653,7 @@ class RecordingService : Service() {
                 uploadInFlight = true
                 retryRun.clear()
                 runSuccesses = 0
+                runSetAside = 0
                 false
             }
         }
@@ -1512,6 +1701,24 @@ class RecordingService : Service() {
                     WearProtocol.STATUS_TRANSCRIBING
                 )
             }
+        }
+
+        // Nothing was written to the file. Known without the network, and Groq would
+        // only refuse it, on this try and on every one after it.
+        if (file.exists() && file.length() == 0L) {
+            // The History write is kept off the main thread, as it is for a transcript.
+            try {
+                pieceExecutor.execute {
+                    try {
+                        finishNoSpeech(file, durationSeconds, nothingRecorded = true)
+                    } catch (e: Exception) {
+                        failUpload(file, durationSeconds, "Error: ${e.message}")
+                    }
+                }
+            } catch (e: java.util.concurrent.RejectedExecutionException) {
+                finishNoSpeech(file, durationSeconds, nothingRecorded = true)
+            }
+            return
         }
 
         if (!isNetworkAvailable()) {
@@ -1619,6 +1826,14 @@ class RecordingService : Service() {
                     android.util.Log.w(TAG, "usage record failed", e)
                 }
 
+                // A tap and an instant stop. Until 2.9.0 this stayed in the Retry queue
+                // as "API error 400" and was refused again on every retry. A file large
+                // enough to hold speech is not taken at Groq's word: it stays in the queue.
+                if (leavesAsEmpty(response.code, responseBody, file.length())) {
+                    finishNoSpeech(file, durationSeconds, nothingRecorded = true)
+                    return
+                }
+
                 if (!response.isSuccessful || responseBody == null) {
                     // A rate limit is per model, so the other one may well take it. Once,
                     // and not to a model Groq has already refused and not yet freed.
@@ -1660,6 +1875,12 @@ class RecordingService : Service() {
                         }.takeIf { it > 0 } ?: wait
                     } else {
                         wait
+                    }
+                    // The recording itself is what Groq will not take. The ones behind
+                    // it are sent all the same.
+                    if (refusalIsTheRecordings(response.code, responseBody)) {
+                        stepAside(file, durationSeconds, describeApiError(response.code, responseBody))
+                        return
                     }
                     // A wait means Groq said a later try could work: a 429 or a 5xx.
                     failUpload(
@@ -2073,7 +2294,7 @@ class RecordingService : Service() {
                 countdown,
                 autoSend = wait > 0,
                 // Not the key and not a limit: Groq did not like the file.
-                pieceRejected = code in 400..499 && code != 401 && code != 403 && code != 429
+                pieceRejected = refusalIsTheRecordings(code, body)
             )
         }
     }
@@ -2427,7 +2648,7 @@ class RecordingService : Service() {
     /** Tappable hand-off when the transcription finished with no UI on screen. */
     /** Tapping it opens Stow, where the Retry button and the reason are waiting. */
     /** A recording made away from the screen came back with no words in it. */
-    private fun showNoSpeechNotification() {
+    private fun showNoSpeechNotification(nothingRecorded: Boolean = false) {
         val pendingIntent = PendingIntent.getActivity(
             this,
             FAILED_NOTIFICATION_ID,
@@ -2437,8 +2658,14 @@ class RecordingService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
-            .setContentTitle(NO_SPEECH_SHORT)
-            .setContentText("Nothing was saved from the last recording.")
+            .setContentTitle(if (nothingRecorded) TranscriptionHistory.NOTHING_RECORDED_TEXT else NO_SPEECH_SHORT)
+            .setContentText(
+                if (nothingRecorded) {
+                    "The last recording was empty. History has a line for it."
+                } else {
+                    "Nothing was saved from the last recording."
+                }
+            )
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentIntent(pendingIntent)
             .setLocalOnly(true)

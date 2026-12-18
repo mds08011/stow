@@ -64,6 +64,8 @@ A service-side clipboard write is *not* a substitute — Android 10+ blocks clip
 | Condition | Behaviour |
 |---|---|
 | No network at upload time | `STATE_ERROR`, audio kept, Retry offered |
+| Groq refuses the one recording, sent in one request (a 4xx other than 401, 403, 404, 408, 409, 425 and 429, and not a `model_...` code), with others waiting behind it | The recording goes to the back of the queue with its audio and the run carries on. The reason is shown when the run ends. With nothing behind it: `STATE_ERROR`, audio kept, Retry offered |
+| Recording with no audio in it: a file of no bytes, or Groq's 400 `audio_too_short` for a file of 16 KB or less | Leaves the queue and is not retried. `STATE_ERROR` says **No speech recorded**, History gets one line with that text, and the run carries on with the next recording |
 | Recording over 20 minutes or 20 MB | Sent in pieces and joined into one note. If a piece stops at a rate limit, `STATE_ERROR` says how many pieces are kept; Retry carries on |
 | API error (401, 429, 5xx) | `STATE_ERROR` with the code; audio kept for a manual retry. A 429 first sends the same recording to the other Whisper model once (`GroqUsage.otherWhisper`), unless Groq refused that one too and its wait has not passed |
 | Polish fails (auto) | Result screen opens with **raw** text, copied, plus a toast |

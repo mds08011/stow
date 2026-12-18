@@ -159,6 +159,22 @@ object GroqWhisperClient {
     }
 
     /**
+     * True when [body] is Groq's refusal of a recording with no audio in it, such as a
+     * tap and an instant stop: a 400 with the code `audio_too_short`. The same file gets
+     * the same answer every time.
+     */
+    fun isAudioTooShort(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val error = try {
+            JSONObject(body).optJSONObject("error")
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (error.isNull("code")) return false
+        return (error.opt("code") as? String) == "audio_too_short"
+    }
+
+    /**
      * Blocking transcription call for background worker threads.
      * Tries [MODEL_TURBO] first (with one transient network retry) and falls back to
      * [MODEL_LARGE] once on HTTP 429.
@@ -210,6 +226,10 @@ object GroqWhisperClient {
             ModelOutcome.Fail("Groq error $status", retryable = true)
         // The model or the address is gone. That stops every recording, not this one.
         status == 404 -> ModelOutcome.Fail("Groq error 404", retryable = false)
+        // Nothing was recorded. Parked, like any refusal of the one recording, so the
+        // phone takes it over Bluetooth and marks it in History.
+        status == 400 && isAudioTooShort(body) ->
+            ModelOutcome.Fail("No speech recorded", retryable = false, itemSpecific = true)
         status !in 200..299 -> ModelOutcome.Fail("Groq error $status", retryable = false, itemSpecific = true)
         else -> {
             val parsed = parseVerboseJson(body)
